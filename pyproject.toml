@@ -1,0 +1,128 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "queueforge"
+dynamic = ["version"]
+description = "Distributed background-job processing platform: REST API, Redis Streams delivery, PostgreSQL source of truth."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy>=2.0,<3",
+    "psycopg[binary]>=3.2,<4",
+    "alembic>=1.13,<2",
+    "redis>=5.0,<7",
+    "pydantic>=2.7,<3",
+    "pydantic-settings>=2.3,<3",
+    "structlog>=24.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "httpx2>=2.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "import-linter>=2.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["queueforge*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "queueforge.__version__" }
+
+# --- Tests ---------------------------------------------------------------------
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs live Postgres and Redis (docker compose up -d postgres redis). Skipped locally when unreachable, required when CI is set.",
+]
+
+[tool.coverage.run]
+source = ["queueforge"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+
+# --- Lint / format --------------------------------------------------------------
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["queueforge", "tests"]
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "N",        # pep8-naming
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "RUF",      # ruff-specific
+    "PT",       # pytest style
+    "T20",      # no print()
+    "ARG",      # unused arguments
+    "RET",      # return statements
+    "TID",      # tidy imports (absolute only)
+]
+ignore = [
+    "RUF012",   # mutable class attributes: pydantic models are fine
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ARG001", "ARG002"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["queueforge"]
+
+# --- Types --------------------------------------------------------------------
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["queueforge"]
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+# --- Import contracts (see docs/01-architecture.md section 1.4) -----------------
+
+[tool.importlinter]
+root_package = "queueforge"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: entrypoints -> adapters -> domain"
+type = "layers"
+layers = [
+    "queueforge.api | queueforge.worker | queueforge.scheduler",
+    "queueforge.persistence | queueforge.queue",
+    "queueforge.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Domain is pure Python: no frameworks, no I/O, no settings"
+type = "forbidden"
+source_modules = ["queueforge.domain"]
+forbidden_modules = [
+    "queueforge.config",
+    "queueforge.logging",
+    "fastapi",
+    "sqlalchemy",
+    "psycopg",
+    "alembic",
+    "redis",
+    "uvicorn",
+    "structlog",
+]

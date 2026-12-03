@@ -1,0 +1,4 @@
+# Normalise line endings: CI and the Docker image are Linux, development is often Windows.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
