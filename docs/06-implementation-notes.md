@@ -922,4 +922,4 @@ clean runner on every push.
 | Event names | `test_no_log_call_spells_its_event_name_as_a_literal`, `test_event_names_are_unique_and_namespaced`. |
 | Settings documented | `test_every_setting_is_documented`: every `Settings` field appears in `.env.example` and in docs/configuration.md. |
 | Image | Multi-stage, 319 MB, runs as uid 10001 with code it cannot write; `queueforge migrate current` reports `0002 (head)` on the Compose database. |
-| Load | CI step "k6 load test, exactly as the README runs it". |
+| Load | CI step "k6 load test, exactly as the README runs it", first run on commit `c4bb4d8` (a standard GitHub-hosted `ubuntu-latest` runner, the whole stack in Compose): 20 jobs/s for 60 s, 1201 of 1201 `SUCCEEDED`, 0 dropped, 0 failed requests. `submit_duration` median 6.0 ms, p95 157 ms, p99 371 ms. `job_latency` median 7.7 ms, p95 194 ms, p99 406 ms. `end_to_end` p95 648 ms, mostly the 500 ms poll interval. 2401 requests (one poll per job on average), never more than 18 virtual users busy. Thresholds: 500 ms and 2 s. |
