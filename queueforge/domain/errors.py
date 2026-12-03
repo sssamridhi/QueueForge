@@ -8,6 +8,7 @@ attempts and lands in the dead-letter queue where a human sees it.
 from __future__ import annotations
 
 import traceback
+from typing import Any
 
 
 class JobError(Exception):
@@ -45,5 +46,19 @@ def describe_exception(exc: BaseException, attempt: int) -> dict[str, object]:
         "type": type(exc).__name__,
         "message": str(exc)[:MAX_ERROR_MESSAGE_CHARS],
         "traceback": formatted,
+        "attempt": attempt,
+    }
+
+
+def lease_expired_error(attempt: int, worker_id: str | None) -> dict[str, Any]:
+    """The ``last_error`` recorded for a lost attempt (docs/04 section 4.1)."""
+    holder = worker_id or "an unknown worker"
+    return {
+        "type": "LeaseExpired",
+        "message": (
+            f"the lease held by {holder} expired before an outcome was recorded: the "
+            "worker crashed, was killed, or could not extend its lease in time"
+        ),
+        "traceback": None,
         "attempt": attempt,
     }

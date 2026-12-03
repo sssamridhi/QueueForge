@@ -40,7 +40,7 @@ XADD qf:stream:default MAXLEN ~ 1000000 *
 | Consume | `XREADGROUP GROUP qf:workers {consumer} COUNT 1 BLOCK 2000 STREAMS qf:stream:{q} >` | `>` = only never-delivered entries. `BLOCK 2000` (`WORKER_BLOCK_MS`) bounds how long shutdown waits for an idle worker and must stay below the Redis socket timeout. Multiple queues: list several `STREAMS` keys in one call. |
 | Acknowledge | `XACK qf:stream:{q} qf:workers {id}` | Only after the outcome transaction commits, or immediately after a rejected (duplicate/stale) claim. |
 | Reclaim | `XAUTOCLAIM qf:stream:{q} qf:workers {scheduler} {min_idle_ms} {cursor} COUNT 100` | Scheduler only. For each reclaimed entry: `XADD` a fresh copy with the same fields, then `XACK` the old id. Loop until the returned cursor is `0-0`. |
-| Consumer hygiene | `XGROUP DELCONSUMER` on graceful shutdown; scheduler prunes consumers with `idle > 24h AND pending = 0` via `XINFO CONSUMERS`. | Keeps the group's consumer list from growing forever across restarts. |
+| Consumer hygiene | `XGROUP DELCONSUMER` on graceful shutdown when the consumer has nothing pending; scheduler prunes consumers with `idle > 24h AND pending = 0` via `XINFO CONSUMERS`, skipping any whose name is an `alive` or `draining` worker. | Keeps the group's consumer list from growing forever across restarts. `DELCONSUMER` discards pending entries, hence the pending and liveness checks (docs/06 M4). |
 
 Why reclaim by **re-publish + ack** rather than letting the scheduler process the
 message or hand it directly to a worker: the scheduler stays free of job
@@ -160,14 +160,27 @@ with the metrics milestone.
 ## 3.9 Startup and shutdown protocol
 
 **Startup (worker):** register in `workers`, ensure consumer groups exist, start
-heartbeat thread, enter the read loop.
+the heartbeat thread, enter the read loop. Each claimed job gets a lease keeper
+thread that extends its lease every `lease_seconds / 3`; it is stopped and
+joined before the outcome is written (R7).
 
 **Graceful shutdown (worker):** on `SIGTERM`/`SIGINT` set a stop flag. The loop
 checks the flag *before* each `XREADGROUP`; a message already read is always
-processed (or rejected and acked) before exit, never abandoned. Sequence: finish
-in-flight handler, commit outcome, `XACK`, `workers.status='draining'`,
-`XGROUP DELCONSUMER` (valid because pending is now 0), `workers.status='dead'`
-with `stopped_at=now()`, exit 0. A second signal exits immediately; the lease path
-recovers the job. Compose sets `stop_grace_period` above the default lease.
+processed (or rejected and acked) before exit, never abandoned (R11). Sequence:
+
+1. finish the in-flight handler, commit the outcome, `XACK`;
+2. stop the heartbeat thread;
+3. `workers.status = 'draining'`;
+4. `XGROUP DELCONSUMER`, only if `XINFO CONSUMERS` shows nothing pending for this
+   consumer. Pending is normally 0 by now; it is not if a claim was abandoned
+   during a database outage, and then the entry is left for the reclaim sweep;
+5. `workers.status = 'dead'` with `stopped_at = now()`;
+6. exit 0.
+
+Every step is best effort: one that fails is logged and skipped, and the
+scheduler's sweeps clean up after it. A second signal exits immediately with
+status 1; the lease path recovers the job. Compose sets the worker's
+`stop_grace_period` to 75 s, above the default 60 s lease, so a job that fits in
+one lease finishes inside the grace period.
 
 **Scheduler:** stateless; a stop flag ends the tick loop after the current tick.

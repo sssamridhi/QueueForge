@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 import uuid
@@ -61,7 +62,13 @@ def runs() -> Counter[uuid.UUID]:
 
 
 @pytest.fixture
-def registry(runs: Counter[uuid.UUID]) -> HandlerRegistry:
+def release() -> threading.Event:
+    """Lets a ``hold`` job finish."""
+    return threading.Event()
+
+
+@pytest.fixture
+def registry(runs: Counter[uuid.UUID], release: threading.Event) -> HandlerRegistry:
     registry = HandlerRegistry()
     lock = threading.Lock()
 
@@ -89,6 +96,13 @@ def registry(runs: Counter[uuid.UUID]) -> HandlerRegistry:
     def bad_input(payload: dict[str, Any], ctx: JobContext) -> Any:
         count(ctx)
         raise NonRetryableError("missing recipient")
+
+    @registry.handler("hold")
+    def hold(payload: dict[str, Any], ctx: JobContext) -> Any:
+        """Runs until the test sets the ``release`` event."""
+        count(ctx)
+        release.wait(timeout=30)
+        return {"lease_lost": ctx.lease_lost.is_set()}
 
     @registry.handler("flaky")
     def flaky(payload: dict[str, Any], ctx: JobContext) -> Any:
@@ -130,3 +144,7 @@ def make_worker(
     yield make
     for worker in started:
         worker.stop.set()
+        # Stops the heartbeat thread, which would otherwise outlive the test and
+        # re-register its row in the next test's freshly truncated tables.
+        with contextlib.suppress(Exception):
+            worker.shutdown()

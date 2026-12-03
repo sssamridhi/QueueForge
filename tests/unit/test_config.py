@@ -94,3 +94,13 @@ def test_get_settings_is_cached(clean_env: None) -> None:
         assert get_settings() is get_settings()
     finally:
         get_settings.cache_clear()
+
+
+def test_liveness_defaults(settings: Settings) -> None:
+    assert settings.worker_dead_after_seconds == 30
+    assert settings.consumer_prune_idle_seconds == 86400
+
+
+def test_dead_after_must_cover_two_heartbeats(clean_env: None) -> None:
+    with pytest.raises(ValidationError, match="WORKER_DEAD_AFTER_SECONDS"):
+        Settings(_env_file=None, worker_heartbeat_seconds=10, worker_dead_after_seconds=15)

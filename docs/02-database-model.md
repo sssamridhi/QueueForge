@@ -144,6 +144,14 @@ CREATE INDEX workers_heartbeat_idx ON workers (last_heartbeat_at) WHERE status <
 The random suffix in `id` means a restarted worker on the same host and PID never
 collides with its previous incarnation's rows or its Redis consumer name.
 
+Status moves `alive -> draining -> dead` on a graceful shutdown. The scheduler's
+dead-worker sweep sets `dead` (with `stopped_at`) on any `alive` or `draining`
+row whose heartbeat is older than `WORKER_DEAD_AFTER_SECONDS`; it never touches
+jobs, because the lease alone decides who owns a running job. A worker that was
+only stalled finds its row `dead` on its next heartbeat and sets it back to
+`alive` with `stopped_at = NULL` (`worker.revived`). A drained worker has
+stopped heartbeating before it marks itself `dead`, so it is never revived.
+
 ### `dead_letters`
 
 ```sql

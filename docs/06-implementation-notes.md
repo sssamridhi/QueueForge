@@ -390,3 +390,261 @@ honest.
 
 The 1000-job burst still runs every job exactly once with the schedulers
 running (507/493 across the two workers).
+
+## M4: Worker liveness, lost-job recovery, graceful shutdown
+
+### Race analysis (before implementation)
+
+M4 adds three background writers that run alongside job execution. In the
+worker, a heartbeat thread runs for the process's lifetime and a lease keeper
+runs per job. In the scheduler there are four new sweeps: lease expiry,
+`XAUTOCLAIM` reclaim, dead workers, and consumer pruning. The worker also gains
+a drain sequence. The lease is the only authority on who owns a running job.
+Heartbeats only describe workers; they never move jobs.
+
+**The lease keeper.** Started when a claim succeeds, stopped and joined before
+the outcome is written. Every `lease_seconds / 3` it runs:
+
+```sql
+UPDATE jobs SET lease_expires_at = now() + :lease
+ WHERE id = :id AND status = 'RUNNING' AND locked_by = :me AND attempts = :n
+```
+
+Zero rows means the lease is gone: it sets `ctx.lease_lost` and stops. A
+database error is not a loss. It tries again next interval, and the outcome
+write's own fence decides in the end.
+
+**R7: an extension fires after the outcome commit.** The keeper is stopped and
+joined before `complete`/`fail` runs, so no extension can follow the outcome.
+Even without that, the extension is fenced on `status = 'RUNNING'` and would
+match nothing. Joining also prevents a misleading `job.lease_lost` after a
+success. Tests: unit, the keeper performs no extension after `stop()`
+returns; integration, extending a finished job returns False.
+
+**R8: an extension fires after the lease sweep expired the lease and another
+worker claimed n+1.** The fence includes `locked_by` and `attempts`, both now
+different, so zero rows: `ctx.lease_lost` is set and the late outcome is
+discarded (`job.lease_lost`). Crash matrix row 6 is this race at the scale of
+a whole job: two workers run the job concurrently, and only the second records
+an outcome. That is the at-least-once boundary, documented, not prevented.
+Test: worker A claims; the lease is expired; the lease sweep moves the job to
+`RETRYING`; worker B claims attempt 2; A's extension and A's outcome both
+return False; B's result stands.
+
+**R15 (new): an extension lands after `lease_expires_at` has passed but before
+any sweep ran.** The extension does not require `lease_expires_at > now()`, so
+it revives the lease. That is deliberate. Nobody else holds the job, the
+worker is demonstrably alive, and refusing would force a pointless retry. If
+the sweep locked the row first, the extension waits on the lock, re-checks,
+finds `RETRYING` and matches nothing. Either order leaves one owner. Test: an
+expired-but-unswept lease is extended successfully, and a later sweep finds
+nothing.
+
+**R13: the lease sweep and the worker's outcome write race at the expiry
+instant.** The lease sweep locks expired rows (`FOR UPDATE SKIP LOCKED`) and
+moves them with a guard of `status = 'RUNNING' AND attempts = :n AND
+lease_expires_at < now()`. The worker's outcome write is fenced on `status =
+'RUNNING' AND locked_by AND attempts`. Whichever commits first wins, and the
+other re-checks and matches nothing. If the worker wins, the job is done and
+the sweep skips it. If the sweep wins, the worker discards its result. Test,
+deterministic: the sweep holds its batch open while a worker thread's
+`complete` waits on the row lock (`pg_stat_activity`); after the sweep
+commits, `complete` returns False and exactly one attempt outcome (`lost`)
+exists. Plus the reverse order.
+
+**The lease sweep applies the retry policy to a lost attempt.** A `LOST` attempt
+counts against `max_attempts` (docs/04 section 4.3). The attempt row gets
+`outcome = 'lost'` and error `{"type": "LeaseExpired", ...}`, and the job
+moves to `RETRYING` or `DEAD_LETTERED` (never `FAILED`) in the same fenced
+transaction. The sweep does not publish: the retry sweep does that once the
+backoff ends, which keeps one publishing path for retries.
+
+**Crash matrix row 3: worker dies after `XREADGROUP`, before the claim.** The
+message sits in a dead consumer's pending list, and `>` never delivers it
+again. The reclaim sweep runs `XAUTOCLAIM` with `min_idle = lease_seconds`,
+takes ownership, `XADD`s a fresh copy with the same fields, then `XACK`s the
+old id, publishing before acking as everywhere else. A crash between the two
+leaves both, and the fence rejects one. Test: read a message as a consumer
+that then vanishes, reclaim it, and it runs exactly once.
+
+**Crash matrix row 5: worker dies after the outcome commit, before `XACK`.**
+Same reclaim path. The copy is rejected by the fence as a stale delivery and
+acked. Test: complete without acking, reclaim, and the handler does not run
+again.
+
+**Reclaim of a message whose job is still running.** A long job's message
+stays pending, unacked, for the whole run, so it becomes "idle" after
+`lease_seconds` even though its worker is fine. The reclaim sweep re-publishes
+it, and the copy is rejected as `job.duplicate_delivery`. One extra message
+per long job per `lease_seconds` is the cost; nothing runs twice. The
+original worker's later `XACK` of the old id is a no-op. Two schedulers
+cannot double-reclaim one entry, because `XAUTOCLAIM` resets the idle time
+atomically. A scheduler that dies between `XAUTOCLAIM` and `XACK` leaves the
+entry in its own consumer's pending list, where it becomes idle again and is
+reclaimed by the next sweep.
+
+**Entries trimmed by `MAXLEN` while pending.** `XAUTOCLAIM` returns their ids as
+deleted and drops them from the pending list. Their jobs are recovered by the
+queued-timeout sweep (M3). They are logged and counted.
+
+**Crash matrix row 4 and row 13: the worker dies mid-handler (crash or
+`SIGKILL`).** The lease expires, and the lease sweep records the lost attempt
+and applies the retry policy. The retry sweep publishes attempt n+1. The
+handler may have produced partial side effects; that is the documented
+at-least-once boundary. Test: a real worker subprocess running a long `sleep`
+job is killed with `proc.kill()` (works on Windows and POSIX). With a 5 s
+lease, the job ends `SUCCEEDED` on another worker with exactly one `lost`
+attempt row.
+
+**Crash matrix row 11 during a job.** Extensions fail while Postgres is down, so
+the lease may expire. The worker retries its outcome write for one lease
+interval; if the lease sweep got there first, the write is fenced off. This
+is row 4 again, so no new mechanism.
+
+**Dead-worker sweep (R12).** `UPDATE workers SET status = 'dead', stopped_at =
+now(), current_job_id = NULL WHERE status IN ('alive','draining') AND
+last_heartbeat_at < now() - :dead_after`. Workers only, never jobs: a worker
+falsely declared dead keeps its job until its lease says otherwise. A worker
+that finds its own row `dead` on its next heartbeat revives it (`alive`,
+`stopped_at = NULL`) and logs `worker.revived`. The heartbeat thread is
+stopped before the drain marks the row `dead`, so drains are never revived.
+Tests: a stale heartbeat is marked dead; a fresh one is not; a revived worker
+goes back to `alive`.
+
+**Consumer pruning (R12).** Per docs/03: `XINFO CONSUMERS`, then `XGROUP
+DELCONSUMER` for consumers with `pending = 0` and `idle > 24 h`, and, added
+here, whose name is not an `alive` or `draining` worker. `DELCONSUMER`
+discards the consumer's pending entries, so the pending check and the delete
+must not straddle a new delivery. The liveness condition rules that out: a
+consumer only receives entries while its worker is reading, and a reading
+worker heartbeats. `DELCONSUMER` returns the number of entries it discarded;
+anything above zero is logged at error level. Tests: prunes an idle, empty,
+dead consumer; keeps one with pending entries; keeps a live worker's.
+
+**R11 and the drain sequence (crash matrix row 12).** The stop flag is checked
+before each read, never after, so a message already read is always processed.
+Drain:
+
+1. finish the in-flight handler, record the outcome and ack;
+2. stop the heartbeat thread;
+3. mark the worker `draining`;
+4. `XGROUP DELCONSUMER` only if the consumer's pending count is 0 (otherwise
+   leave it for reclaim and log why);
+5. mark the worker `dead` with `stopped_at`;
+6. exit 0.
+
+A second signal exits immediately with status 1, and the lease path recovers
+the job. Compose's `stop_grace_period` (75 s) exceeds the default lease, so a
+job that fits in one lease finishes inside the grace period. Tests: in
+process, stop during a 1 s handler, then `SUCCEEDED`, row `dead`, consumer
+gone; and a message returned by a read that was in flight when stop was set
+is still processed (R11). As a subprocess, `SIGTERM` during a 3 s job exits 0
+(POSIX only: Windows cannot deliver SIGTERM to a Python process).
+
+**Chaos (the done-when).** `scripts/chaos.py` runs a 2000-job burst while
+`docker kill`ing a random worker container every 2 s and starting it again.
+Success means every job `SUCCEEDED` and exactly one `succeeded` attempt row
+per job. Lost attempts are allowed and counted.
+
+### Findings during implementation
+
+**`start()` could run twice and leak a heartbeat thread.** The integration
+fixture starts workers, and `run()` calls `start()` again. Each call started a
+heartbeat thread, and only the last was stopped. A leaked thread outlives its
+test, finds its row gone after the next test's `TRUNCATE`, and re-registers it
+(`on_missing`), polluting that test's `workers` table. `start()` now reuses a
+running heartbeat (unit test `test_starting_twice_keeps_one_heartbeat`), and the
+fixture shuts its workers down on teardown.
+
+**`block_ms = 0` meant opposite things in the fake and the adapter.** The
+in-memory queue treated it as "do not wait"; redis-py sends `BLOCK 0`, which
+Redis reads as "wait forever". Settings forbid values below 100 ms, so
+production was never exposed, but a test calling `read(..., 0)` on the real
+adapter would hang. The adapter now omits `BLOCK` for `block_ms <= 0`, the
+protocol documents it, and `test_a_zero_block_read_returns_at_once` pins it.
+
+**No coupling between heartbeat and lease settings.** A validator requiring
+`WORKER_HEARTBEAT_SECONDS <= LEASE_SECONDS / 3` was written and then removed.
+Extensions run on their own `lease / 3` timer per job; the heartbeat only feeds
+the dead-worker sweep, whose threshold must cover two missed heartbeats
+(`WORKER_DEAD_AFTER_SECONDS >= 2 * WORKER_HEARTBEAT_SECONDS`, validated). The
+removed rule would also have rejected the short chaos lease for no reason.
+
+**Order inside a tick.** Lease expiry runs first, so a job lost this tick moves to
+`RETRYING` and the retry sweep in the same tick publishes it once its backoff
+ends. A database outage at that first step skips the tick (every later step but
+reclaim needs the database, and reclaim can wait a second). Reclaim, the
+dead-worker sweep and pruning run after the sweeps, each failing on its own.
+Pruning runs on the first tick and then every 60 ticks: it scans every consumer
+of every stream and has a 24 h threshold, so once a second is pointless.
+
+**A long job costs one duplicate message per lease.** As analysed: its message
+stays pending and unacked while it runs, so the reclaim sweep republishes it
+after `lease_seconds`. Measured in `test_reclaiming_a_long_running_job_is_a_harmless_duplicate`:
+the copy is rejected as `job.duplicate_delivery` and acked, the handler runs
+once, and the original worker's later `XACK` of the reclaimed id is a no-op.
+Acking the original at claim time would avoid this but reopen crash row 5, so
+the duplicate stays.
+
+**Windows cannot test `SIGTERM` in a child Python process.** `send_signal(SIGTERM)`
+on Windows is `TerminateProcess`, so the two drain tests run only on POSIX (CI)
+and skip locally with a reason. `kill()` behaves the same everywhere, so the
+crash-recovery test runs on both. CI also stops the Compose workers with
+`docker compose stop` after the chaos run and requires every one to exit 0.
+
+**The first chaos script measured its own slowness.** It looked up containers
+with `docker compose ps`, then killed, slept and restarted in series. On Docker
+Desktop each of those calls takes 1.4 to 1.8 s, so "every 2 s" became one kill
+per 12.8 s (run 1 below). The script now looks the containers up once, restarts
+each victim from its own timer thread, and keeps a fixed cadence (one kill per
+2.2 s in run 2). Run 2 exposed a second artifact: a restarted container counted
+as up while still booting, and under CPU load (the test suite was running at
+the same time) boot took longer than the gap between kills, so containers were
+often killed again before registering. A process killed mid-boot holds nothing,
+so those kills test nothing and only starve the run: 350 kills produced 49 lost
+attempts. Victims must now have been up for `--min-uptime` (5 s).
+
+**Killing the API and schedulers too, and a two-minute freeze that was Docker.**
+`--services worker,scheduler,api` extends the chaos to the other processes
+(crash rows 1, 2, 7, 8). The first such run failed: one submission gave up
+after two minutes of retries. Every process had gone quiet at once: no
+attempts finished, two freshly registered workers never sent a heartbeat, the
+API logged nothing, and Postgres saw no disconnects, although the script kept
+firing kills. Then everything came back within seconds, and every job that
+existed finished exactly once. A dead client's open transaction holding row
+locks was ruled out directly: a probe container took a transaction-scoped
+advisory lock and was `docker kill`ed, and Postgres logged the reset and
+released the lock within 2 s. The script's restarts had queued up behind a
+stalled Docker Desktop (each `docker kill`, `start` and `exec` goes through it)
+while its kills kept landing, until every container was down. That tests
+"everything dies" rather than the done-when's "any single process", so victims
+are now limited to `--max-down` (1) containers down at a time, and a tick is
+skipped while a restart is pending. Submissions retry with the same
+`Idempotency-Key` for up to 120 s.
+
+**The lease keeper is cheap.** Starting, stopping and joining it costs 0.3 ms per
+job (2000 iterations against the fake store), against a median of 30 ms from
+claim to outcome for an `echo` job on the Compose stack. M4 adds no measurable
+throughput cost; the stack still finishes a 600-job burst at about 15 jobs/s
+end to end, limited by submission at 21 jobs/s (the API CPU cost recorded for
+M5 in M3).
+
+### Verification
+
+| Race or row | Test |
+|---|---|
+| R7 | Unit `test_no_extension_runs_after_the_keeper_is_stopped`; integration `test_extending_a_finished_job_is_refused`. |
+| R8, row 6 | Unit `test_a_refused_extension_sets_lease_lost_and_ends_the_keeper` and `test_the_handler_sees_lease_lost_and_its_result_is_discarded` (the handler observes `ctx.lease_lost`; the outcome is fenced off; the message is still acked). Integration `test_a_late_worker_can_neither_extend_nor_record_after_a_takeover`: A's extension and outcome both return False after B claims attempt 2; B's result stands; attempt rows `lost`, `succeeded`. |
+| R15 | `test_an_expired_but_unswept_lease_is_revived_by_its_owner`: the extension succeeds, the sweep then finds nothing, and the owner completes. |
+| R13 | `test_when_the_sweep_locks_first_the_late_outcome_is_discarded`: the worker's `complete` is observed waiting on the sweep's row lock in `pg_stat_activity`, returns False after the sweep commits, and exactly one attempt row (`lost`) exists. Reverse order: `test_when_the_worker_commits_first_the_sweep_finds_nothing`, with `SKIP LOCKED` passing over the row the worker holds. |
+| Lease sweep | `test_the_lease_sweep_records_a_lost_attempt_and_schedules_a_retry` (`LeaseExpired` error on the job and the attempt, locks cleared, `current_job_id` cleared); `test_a_lost_last_attempt_is_dead_lettered` (a `dead_letters` row, never `FAILED`); `test_a_live_lease_is_left_alone`. Unit: retry policy, raced leases skipped, batching. |
+| Row 3 | `test_a_message_read_by_a_vanished_consumer_runs_exactly_once`. |
+| Row 5 | `test_a_completed_but_unacked_message_does_not_run_again`: the copy is a stale delivery; the handler does not run. |
+| Long jobs | `test_reclaiming_a_long_running_job_is_a_harmless_duplicate`. |
+| Trimmed entries | `test_reclaim_reports_entries_trimmed_while_pending` (adapter level), plus paging and consumer tests for the new adapter methods. |
+| R12 | `test_silent_workers_are_marked_dead_and_a_live_one_revives_itself`; `test_the_dead_worker_sweep_never_touches_jobs`; `test_only_empty_idle_consumers_of_gone_workers_are_pruned` (keeps a live worker's and one with pending entries). Unit: revive, missing row re-registers, heartbeat outage. |
+| R11 | Unit `test_a_message_read_as_stop_arrives_is_still_processed`. |
+| Row 12 | In process `test_stop_during_a_job_finishes_it_then_drains` (`SUCCEEDED`, row `dead`, consumer gone). Unit: drain order, a consumer with pending entries kept, each step surviving outages, an unexpected error still marking the row dead. Subprocess, POSIX only: `test_sigterm_finishes_the_job_drains_and_exits_zero` (3 s job) and `test_a_second_sigterm_exits_at_once_with_status_one`. CI: `docker compose stop worker` after the chaos run, every worker exit code 0. |
+| Rows 4, 13 | `test_a_killed_worker_s_job_is_recovered_by_another`: a real `queueforge-worker` process with a 5 s lease is killed mid-`sleep`; the job ends `SUCCEEDED` on attempt 2 in another worker with attempt rows `lost`, `succeeded` (about 13 s). |
+| Tick order | Unit: lease expiry before the sweeps and dead workers after; an outage at lease expiry skips the tick; a Redis outage defers only reclaim and pruning; pruning on the first tick and every N. |
+| Done-when | `scripts/chaos.py` on Compose, `LEASE_SECONDS=10`, 2000 `sleep(0.05)` jobs, `max_attempts=10`. Run 1 (2 workers, first script): 51 kills in 655 s, 2000/2000 `SUCCEEDED`, each with exactly one `succeeded` attempt, 7 lost attempts recovered. Run 2 (4 workers, fixed cadence): 350 kills, one per 2.2 s, 2000/2000 exactly once, 49 lost attempts recovered. Run 3 (`--services worker,scheduler,api`: 4 workers, 2 schedulers and the API, at most one down at a time): 43 kills (27 worker, 8 scheduler, 8 API), one per 5.0 s, limited by Docker Desktop restarting a container in about 5 s; 2000/2000 exactly once in 214 s, 9 lost attempts recovered. An earlier identical run: 38 kills, 2000/2000 exactly once, 14 lost attempts. Redis is not killed: with AOF `everysec` a kill can drop up to a second of stream entries, whose jobs come back only through the 10-minute queued-timeout sweep. That path is covered by M3's `test_jobs_stranded_by_a_redis_flush_are_recovered` (row 10) and the row 9 outage tests. CI runs run 3's configuration with 500 jobs, then stops the workers and requires exit code 0 from each. After all the runs, each of the ~200 consumers left behind by killed workers and schedulers had 0 pending entries: everything a killed process held was reclaimed. The prune sweep removes them once idle for 24 h. Locally, `docker compose stop worker` during a 3 s job finished it (`SUCCEEDED`, attempt 1), and both workers logged `worker.draining` then `worker.stopped`, removed their consumers and exited 0. |

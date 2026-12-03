@@ -47,6 +47,16 @@ class Settings(BaseSettings):
     worker_heartbeat_seconds: int = Field(default=5, ge=1)
     pending_grace_seconds: int = Field(default=10, ge=1)
     queued_timeout_seconds: int = Field(default=600, ge=1)
+    worker_dead_after_seconds: int = Field(
+        default=30,
+        ge=2,
+        description="A worker whose heartbeat is older than this is marked dead (rows only).",
+    )
+    consumer_prune_idle_seconds: int = Field(
+        default=86400,
+        ge=60,
+        description="Empty consumers idle this long, whose worker is gone, are deleted.",
+    )
     scheduler_tick_seconds: float = Field(default=1.0, gt=0)
     scheduler_batch_size: int = Field(
         default=100,
@@ -90,6 +100,13 @@ class Settings(BaseSettings):
     def _check_backoff_bounds(self) -> Settings:
         if self.backoff_cap_seconds < self.backoff_base_seconds:
             raise ValueError("BACKOFF_CAP_SECONDS must be >= BACKOFF_BASE_SECONDS")
+        return self
+
+    @model_validator(mode="after")
+    def _check_liveness_intervals(self) -> Settings:
+        # At least two missed heartbeats before a worker is called dead (docs/06 M4).
+        if self.worker_dead_after_seconds < 2 * self.worker_heartbeat_seconds:
+            raise ValueError("WORKER_DEAD_AFTER_SECONDS must be >= 2 * WORKER_HEARTBEAT_SECONDS")
         return self
 
     @model_validator(mode="after")

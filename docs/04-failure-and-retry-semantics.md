@@ -131,7 +131,7 @@ whether the handler may run more than once.
 | 9 | Redis unreachable | API: `202`, jobs `PENDING`. Workers: reconnect loop. Scheduler: Postgres-only sweeps continue | Pending-sweep drains the backlog when Redis returns | No |
 | 10 | Redis restarted with data loss | `QUEUED` rows with no message; PEL gone | Queued-timeout sweep (10 min) re-publishes | No |
 | 11 | Postgres unreachable | API `503`. Worker: cannot claim, so it does **not** ack, sleeps with backoff, retries; message stays in PEL. Worker holding a finished job retries the outcome write for up to one lease interval | Postgres returns | Possible for a job whose outcome write ultimately failed (becomes case 4) |
-| 12 | `SIGTERM` during a job | Worker drains: finishes, commits, acks, deregisters, exits 0 | Nothing needed | No |
+| 12 | `SIGTERM` during a job | Worker drains: finishes, commits, acks; stops heartbeating; marks itself `draining`; deletes its consumer if nothing is pending for it; marks itself `dead`; exits 0. A second signal exits at once with status 1 (then as 4) | Nothing needed | No |
 | 13 | `SIGKILL` during a job (grace period exceeded) | Same as 4 | Lease | Yes |
 | 14 | Handler raises `NonRetryableError` | `FAILED` | Client fixes input and resubmits | No |
 | 15 | Handler fails `max_attempts` times | `DEAD_LETTERED` | Operator inspects, replays | Not applicable |
@@ -149,7 +149,7 @@ a test that reproduces it.
 | R4 | Two scheduler replicas pick up the same due job | Double `XADD`, or both mark it | `SELECT ... FOR UPDATE SKIP LOCKED` in batches of 100; the second replica skips locked rows. Even if a duplicate `XADD` slipped through, CAS rejects the second delivery. |
 | R5 | Two `POST /jobs` with the same `Idempotency-Key` arrive concurrently | Two jobs created | Partial unique index with `INSERT ... ON CONFLICT DO NOTHING RETURNING`: the second insert waits on the first, returns no row, and re-reads the winner. Same fingerprint `200`, different `422`. |
 | R6 | Two processes call `XGROUP CREATE` at once | Second raises `BUSYGROUP` | Catch and ignore. |
-| R7 | Lease-extension thread fires after the outcome commit | Lease "extended" on a finished job | Extension is fenced on `status='RUNNING' AND locked_by=me AND attempts=n`: 0 rows. The thread is also stopped before the next read. |
+| R7 | Lease-extension thread fires after the outcome commit | Lease "extended" on a finished job | Extension is fenced on `status='RUNNING' AND locked_by=me AND attempts=n`: 0 rows. The lease keeper is also stopped and joined before the outcome is written, so in practice it never fires late (M4). |
 | R8 | Lease-extension fires after the scheduler expired the lease and another worker claimed `n+1` | Original worker "revives" its lease on someone else's attempt | Same fence: `attempts` is now `n+1` and `locked_by` differs, so 0 rows; the worker sets `ctx.lease_lost`. |
 | R9 | Host clock skew between API, workers, scheduler | Leases expire early/late, retries fire early/late | All deadlines are set and compared with Postgres `now()`. Application clocks are never compared to stored timestamps. |
 | R10 | Queue legitimately backlogged longer than `queued_timeout` | Scheduler re-publishes jobs that are simply waiting | Only cost is duplicate messages rejected by CAS. Tunable; queue-age metric later. |
@@ -157,6 +157,7 @@ a test that reproduces it.
 | R12 | Worker restarts with the same hostname and PID | Confuses its own old `workers` row and Redis consumer PEL with the new instance | Worker id includes 8 random hex chars; old row is marked dead by the heartbeat sweep, old consumer is pruned. |
 | R13 | Scheduler lease sweep and worker outcome write race on the same job at the exact expiry instant | Both try to close the attempt | Both are fenced on `status='RUNNING'`; exactly one `UPDATE` matches. Whichever wins is correct: if the worker wins, the job is done; if the scheduler wins, the worker discards its result. |
 | R14 | A worker reads a message the scheduler published but whose `QUEUED` commit has not landed (the retry sweep publishes a whole batch before committing) | The claim's predicate fails against the worker's snapshot (`RETRYING`) without waiting for the row lock; the message is acked as stale and the job sits `QUEUED` with no message until the queued-timeout sweep | The claim accepts `RETRYING` (as it accepts `PENDING`), still fenced by attempt number; it then waits on the sweep's lock and claims the committed `QUEUED` row. Found during M3 analysis (docs/06). |
+| R15 | A lease extension lands after `lease_expires_at` has passed but before any lease sweep ran | The extension revives a lease that had technically expired | Deliberate: the extension does not require `lease_expires_at > now()`. Nobody else holds the job and its worker is demonstrably alive, so a retry would be pointless. If the sweep locked the row first, the extension waits, re-checks, finds `RETRYING` and matches nothing. Either order leaves one owner. Found during M4 analysis (docs/06). |
 
 ## 4.8 Idempotent submission
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from time import perf_counter
 
@@ -120,3 +121,73 @@ def test_malformed_messages_are_acked_and_skipped(
 
     assert [entry["event"] for entry in logs] == ["queue.malformed_message"] * 3
     assert pending(clean_redis) == 0
+
+
+def test_a_zero_block_read_returns_at_once(rq: RedisStreamsQueue) -> None:
+    """``BLOCK 0`` is "forever" to Redis; the protocol means "do not wait"."""
+    result: list[object] = []
+    reader = threading.Thread(target=lambda: result.append(rq.read(["default"], "c1", 0)))
+    reader.daemon = True
+    reader.start()
+    reader.join(timeout=2)
+
+    assert not reader.is_alive()
+    assert result == [[]]
+
+
+def test_reclaim_takes_only_idle_entries_in_pages(
+    rq: RedisStreamsQueue, clean_redis: redis.Redis
+) -> None:
+    for attempt in range(1, 6):
+        rq.publish("default", uuid.uuid4(), attempt)
+    for _ in range(5):
+        rq.read(["default"], "ghost", 1)
+    time.sleep(0.1)
+    rq.publish("default", uuid.uuid4(), 9)
+    rq.read(["default"], "busy", 1)  # not idle yet
+
+    taken = []
+    start = "0-0"
+    while True:
+        page = rq.reclaim("default", "sweeper", min_idle_ms=80, start=start, count=2)
+        taken.extend(page.messages)
+        start = page.next_start
+        if start == "0-0":
+            break
+
+    assert sorted(m.attempt for m in taken) == [1, 2, 3, 4, 5]
+    owners = {c.name: c.pending for c in rq.consumers("default")}
+    assert owners == {"ghost": 0, "busy": 1, "sweeper": 5}
+
+
+def test_reclaim_reports_entries_trimmed_while_pending(
+    rq: RedisStreamsQueue, clean_redis: redis.Redis
+) -> None:
+    rq.publish("default", uuid.uuid4(), 1)
+    (message,) = rq.read(["default"], "ghost", 1)
+    clean_redis.xtrim(stream_key("default"), maxlen=0)
+
+    page = rq.reclaim("default", "sweeper", min_idle_ms=0)
+
+    assert page.messages == []
+    assert page.deleted_ids == [message.message_id]
+    assert pending(clean_redis) == 0
+
+
+def test_consumers_report_pending_and_deleting_one_discards_its_entries(
+    rq: RedisStreamsQueue, clean_redis: redis.Redis
+) -> None:
+    rq.publish("default", uuid.uuid4(), 1)
+    rq.read(["default"], "holder", 1)
+    rq.read(["default"], "empty", 1)
+    time.sleep(0.02)
+
+    infos = {c.name: c for c in rq.consumers("default")}
+    assert (infos["holder"].pending, infos["empty"].pending) == (1, 0)
+    assert infos["empty"].idle_ms >= 10
+
+    assert rq.delete_consumer("default", "empty") == 0
+    assert rq.delete_consumer("default", "holder") == 1  # discarded: hence the checks
+    assert rq.consumers("default") == []
+    assert pending(clean_redis) == 0
+    assert rq.queues() == ["default"]

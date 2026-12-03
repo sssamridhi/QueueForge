@@ -46,6 +46,17 @@ class JobStore(Protocol):
 
     def mark_worker_stopped(self, worker_id: str) -> None: ...
 
+    def mark_worker_draining(self, worker_id: str) -> None: ...
+
+    def heartbeat(self, worker_id: str) -> str:
+        """``"ok"``, ``"revived"`` (the dead-worker sweep had given up on us) or
+        ``"missing"`` (the row is gone)."""
+        ...
+
+    def extend_lease(self, job: Job, *, worker_id: str) -> bool:
+        """False when the lease is gone (R7, R8): stop and let the outcome be fenced."""
+        ...
+
     def claim(self, job_id: uuid.UUID, *, attempt: int, worker_id: str) -> ClaimResult: ...
 
     def complete(self, job: Job, *, worker_id: str, result: Any) -> bool:
@@ -84,6 +95,20 @@ class SqlJobStore:
     def mark_worker_stopped(self, worker_id: str) -> None:
         with self._transaction() as session:
             repositories.mark_worker_stopped(session, worker_id)
+
+    def mark_worker_draining(self, worker_id: str) -> None:
+        with self._transaction() as session:
+            repositories.mark_worker_draining(session, worker_id)
+
+    def heartbeat(self, worker_id: str) -> str:
+        with self._transaction() as session:
+            return repositories.heartbeat(session, worker_id)
+
+    def extend_lease(self, job: Job, *, worker_id: str) -> bool:
+        with self._transaction() as session:
+            return repositories.extend_lease(
+                session, job.id, attempt=job.attempts, worker_id=worker_id, lease=self._lease
+            )
 
     def claim(self, job_id: uuid.UUID, *, attempt: int, worker_id: str) -> ClaimResult:
         with self._transaction() as session:

@@ -12,7 +12,7 @@ from typing import Any
 
 from queueforge.domain.job import Job, JobStatus
 from queueforge.domain.retry import RetryDecision
-from queueforge.domain.scheduling import DueJob, Sweep
+from queueforge.domain.scheduling import DueJob, ExpiredLease, Sweep
 from queueforge.domain.state_machine import CLAIMABLE_STATUSES
 from queueforge.queue.memory import InMemoryQueue
 from queueforge.queue.protocol import Message, QueueUnavailableError
@@ -58,6 +58,10 @@ class FakeStore:
         self.record_outages = 0
         self.register_outages = 0
         self.lose_lease = False
+        self.heartbeat_outages = 0
+        self.extend_outages = 0
+        self.heartbeats = 0
+        self.extensions = 0
         self.dead_letters: list[tuple[uuid.UUID, str | None]] = []
         self._lock = threading.Lock()
 
@@ -76,6 +80,37 @@ class FakeStore:
     def mark_worker_stopped(self, worker_id: str) -> None:
         self.journal.append("deregister")
         self.workers[worker_id] = "dead"
+
+    def mark_worker_draining(self, worker_id: str) -> None:
+        self.journal.append("draining")
+        if self.workers.get(worker_id) == "alive":
+            self.workers[worker_id] = "draining"
+
+    def heartbeat(self, worker_id: str) -> str:
+        with self._lock:
+            if self.heartbeat_outages:
+                self.heartbeat_outages -= 1
+                raise StoreUnavailableError("database down")
+            self.heartbeats += 1
+            state = self.workers.get(worker_id)
+            if state is None:
+                return "missing"
+            self.workers[worker_id] = "alive"
+            return "revived" if state == "dead" else "ok"
+
+    def extend_lease(self, job: Job, *, worker_id: str) -> bool:
+        with self._lock:
+            if self.extend_outages:
+                self.extend_outages -= 1
+                raise StoreUnavailableError("database down")
+            self.extensions += 1
+            current = self.jobs[job.id]
+            return not (
+                self.lose_lease
+                or current.status is not JobStatus.RUNNING
+                or current.locked_by != worker_id
+                or current.attempts != job.attempts
+            )
 
     def claim(self, job_id: uuid.UUID, *, attempt: int, worker_id: str) -> ClaimResult:
         with self._lock:
@@ -198,3 +233,61 @@ class FailingQueue(InMemoryQueue):
             raise self.error
         self.succeed -= 1
         return super().publish(queue, job_id, attempt)
+
+
+@dataclass
+class FakeLivenessStore:
+    """Implements ``LivenessStore``. ``raced`` leases are ones a worker finished or
+    extended between the lock and the update: ``expire`` returns None for them."""
+
+    leases: list[ExpiredLease] = field(default_factory=list)
+    expired: list[tuple[ExpiredLease, RetryDecision, dict[str, Any]]] = field(default_factory=list)
+    raced: set[uuid.UUID] = field(default_factory=set)
+    stale_workers: list[str] = field(default_factory=list)
+    live: set[str] = field(default_factory=set)
+    outage: bool = False
+    calls: list[str] = field(default_factory=list)
+
+    def add_lease(self, *, attempts: int = 1, max_attempts: int = 5) -> ExpiredLease:
+        lease = ExpiredLease(
+            id=uuid.uuid4(), attempts=attempts, max_attempts=max_attempts, locked_by="w-gone"
+        )
+        self.leases.append(lease)
+        return lease
+
+    @contextmanager
+    def expired_batch(self, *, limit: int) -> Iterator[_FakeExpiredBatch]:
+        if self.outage:
+            raise StoreUnavailableError("database down")
+        self.calls.append("expired_batch")
+        batch = _FakeExpiredBatch(self.leases[:limit], self.raced)
+        yield batch
+        self.leases = self.leases[len(batch.leases) :]
+        self.expired.extend(batch.expired)
+
+    def mark_dead_workers(self, *, dead_after: timedelta) -> list[str]:
+        if self.outage:
+            raise StoreUnavailableError("database down")
+        self.calls.append("dead_workers")
+        dead, self.stale_workers = self.stale_workers, []
+        return dead
+
+    def live_worker_ids(self, worker_ids: Sequence[str]) -> set[str]:
+        if self.outage:
+            raise StoreUnavailableError("database down")
+        return set(worker_ids) & self.live
+
+
+@dataclass
+class _FakeExpiredBatch:
+    leases: Sequence[ExpiredLease]
+    raced: set[uuid.UUID]
+    expired: list[tuple[ExpiredLease, RetryDecision, dict[str, Any]]] = field(default_factory=list)
+
+    def expire(
+        self, lease: ExpiredLease, *, decision: RetryDecision, error: dict[str, Any]
+    ) -> Job | None:
+        if lease.id in self.raced:
+            return None
+        self.expired.append((lease, decision, error))
+        return make_job(id=lease.id, status=decision.status, attempts=lease.attempts)

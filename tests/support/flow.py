@@ -129,3 +129,41 @@ def insert_jobs(
             },
         )
         return [row.id for row in rows]
+
+
+def lock_waiters(engine: Engine) -> int:
+    """Sessions in the test database waiting on a row lock right now."""
+    with engine.connect() as conn:
+        return int(
+            conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                )
+            ).scalar_one()
+        )
+
+
+def expire_lease_now(engine: Engine, job_id: uuid.UUID) -> None:
+    """Backdate a running job's lease, as if its worker had stopped extending it."""
+    with engine.begin() as conn:
+        updated = conn.execute(
+            text(
+                "UPDATE jobs SET lease_expires_at = now() - interval '1 second'"
+                " WHERE id = :id AND status = 'RUNNING'"
+            ),
+            {"id": job_id},
+        ).rowcount
+    assert updated == 1
+
+
+def make_retry_due(engine: Engine, job_id: uuid.UUID) -> None:
+    with engine.begin() as conn:
+        updated = conn.execute(
+            text(
+                "UPDATE jobs SET scheduled_at = now() - interval '1 second'"
+                " WHERE id = :id AND status = 'RETRYING'"
+            ),
+            {"id": job_id},
+        ).rowcount
+    assert updated == 1

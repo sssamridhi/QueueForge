@@ -17,6 +17,14 @@ Retry rules, from docs/06 M2:
   without acking (crash matrix row 11).
 - Acking fails: retry briefly, then leave it; a redelivery is fenced off.
 
+Liveness (docs/06 M4): a heartbeat thread runs from ``start`` to ``shutdown``, and
+a lease keeper extends each job's lease while its handler runs. The keeper is
+stopped and joined before the outcome is written (R7).
+
+Drain (docs/03 section 3.9): after ``stop`` the loop finishes the message in hand,
+then ``shutdown`` stops the heartbeat, marks the worker ``draining``, deletes its
+consumer if nothing is pending for it, and marks it ``dead``.
+
 Failure handling (docs/04 sections 4.1 and 4.4): ``NonRetryableError`` (which
 includes unknown job types and unusable results) ends the job as ``FAILED``; any
 other ``Exception`` is retryable and the job becomes ``RETRYING`` with backoff,
@@ -52,6 +60,7 @@ from queueforge.identity import make_process_id
 from queueforge.queue.protocol import Message, Queue, QueueUnavailableError
 from queueforge.services.execution import ClaimResult, JobStore, StoreUnavailableError
 from queueforge.worker.context import JobContext
+from queueforge.worker.heartbeat import HeartbeatThread, LeaseKeeper
 from queueforge.worker.registry import HandlerRegistry
 
 log = structlog.get_logger("queueforge.worker")
@@ -73,6 +82,15 @@ class WorkerConfig:
     lease_seconds: int = 60
     # Backoff between attempts of a failing job (docs/04 section 4.3).
     retry_policy: BackoffPolicy = field(default_factory=BackoffPolicy)
+    heartbeat_seconds: float = 5.0
+    # Defaults to a third of the lease, so two extensions can fail before it lapses.
+    lease_extend_seconds: float | None = None
+
+    @property
+    def extend_every(self) -> float:
+        if self.lease_extend_seconds is not None:
+            return self.lease_extend_seconds
+        return self.lease_seconds / 3
 
 
 @dataclass(frozen=True)
@@ -112,6 +130,7 @@ class Worker:
         self._monotonic = monotonic
         self._backoff = backoff
         self._rng = rng
+        self._heartbeat: HeartbeatThread | None = None
         self._redis_failures = 0
         self.log = log.bind(worker_id=config.worker_id)
 
@@ -125,12 +144,7 @@ class Worker:
         failures = 0
         while not self.stop.is_set():
             try:
-                self.store.register_worker(
-                    self.config.worker_id,
-                    hostname=socket.gethostname(),
-                    pid=os.getpid(),
-                    queues=self.config.queues,
-                )
+                self._register()
                 self.queue.ensure_groups(self.config.queues)
             except (StoreUnavailableError, QueueUnavailableError) as exc:
                 failures += 1
@@ -138,11 +152,28 @@ class Worker:
                 self.log.warning("worker.start_retry", error=str(exc), retry_in_s=round(delay, 2))
                 self.stop.wait(delay)
                 continue
+            if self._heartbeat is None:  # start() may run twice; one heartbeat per worker
+                self._heartbeat = HeartbeatThread(
+                    self.store,
+                    self.config.worker_id,
+                    interval=self.config.heartbeat_seconds,
+                    log=self.log,
+                    on_missing=self._register,
+                )
+                self._heartbeat.start()
             self.log.info(
                 events.WORKER_STARTED, queues=self.config.queues, handlers=self.registry.names()
             )
             return True
         return False
+
+    def _register(self) -> None:
+        self.store.register_worker(
+            self.config.worker_id,
+            hostname=socket.gethostname(),
+            pid=os.getpid(),
+            queues=self.config.queues,
+        )
 
     def run(self) -> None:
         """Process messages until ``stop`` is set, then deregister."""
@@ -155,11 +186,42 @@ class Worker:
             self.shutdown()
 
     def shutdown(self) -> None:
+        """The drain sequence after the last message is finished (docs/03 section 3.9).
+
+        Best effort throughout: a step that fails is logged and skipped, because
+        the scheduler's sweeps clean up anything left behind.
+        """
+        if self._heartbeat is not None:
+            self._heartbeat.stop()
         try:
-            self.store.mark_worker_stopped(self.config.worker_id)
+            self.store.mark_worker_draining(self.config.worker_id)
+            self.log.info(events.WORKER_DRAINING)
         except StoreUnavailableError as exc:
-            self.log.warning("worker.deregister_failed", error=str(exc))
+            self.log.warning("worker.drain_mark_failed", error=str(exc))
+        try:
+            self._remove_consumer()
+        finally:  # an unexpected Redis error must not leave the row claiming we are alive
+            try:
+                self.store.mark_worker_stopped(self.config.worker_id)
+            except StoreUnavailableError as exc:
+                self.log.warning("worker.deregister_failed", error=str(exc))
         self.log.info(events.WORKER_STOPPED)
+
+    def _remove_consumer(self) -> None:
+        """``XGROUP DELCONSUMER`` discards the consumer's pending entries, so only
+        delete it when it has none; otherwise the reclaim sweep needs them."""
+        me = self.config.worker_id
+        for queue in self.config.queues:
+            try:
+                mine = [c for c in self.queue.consumers(queue) if c.name == me]
+                if not mine:
+                    continue
+                if mine[0].pending:
+                    self.log.warning("worker.consumer_kept", queue=queue, pending=mine[0].pending)
+                    continue
+                self.queue.delete_consumer(queue, me)
+            except QueueUnavailableError as exc:
+                self.log.warning("worker.consumer_remove_failed", queue=queue, error=str(exc))
 
     # --- one iteration -------------------------------------------------------------
 
@@ -211,8 +273,18 @@ class Worker:
         structlog.contextvars.bind_contextvars(job_type=job.job_type)
         self.log.info(events.JOB_CLAIMED, message_id=message.message_id)
 
+        lease_lost = threading.Event()
         started = self._monotonic()
-        outcome = self._execute(job)
+        with LeaseKeeper(
+            self.store,
+            job,
+            self.config.worker_id,
+            interval=self.config.extend_every,
+            lost=lease_lost,
+            log=self.log,
+        ):
+            outcome = self._execute(job, lease_lost)
+        # The keeper is stopped and joined here, before the outcome is written (R7).
         duration_ms = round((self._monotonic() - started) * 1000, 1)
 
         recorded = self._record(job, outcome)
@@ -279,7 +351,7 @@ class Worker:
         else:
             self.log.warning(events.JOB_FAILED, **details)
 
-    def _execute(self, job: Job) -> _Success | _Failure:
+    def _execute(self, job: Job, lease_lost: threading.Event) -> _Success | _Failure:
         ctx = JobContext(
             job_id=job.id,
             job_type=job.job_type,
@@ -287,7 +359,7 @@ class Worker:
             attempt=job.attempts,
             max_attempts=job.max_attempts,
             worker_id=self.config.worker_id,
-            lease_lost=threading.Event(),
+            lease_lost=lease_lost,
             log=self.log,
         )
         try:

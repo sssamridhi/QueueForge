@@ -64,7 +64,8 @@ submission, worker liveness, and structured operational logs.
         |  * RUNNING with lease expired     -> record lost attempt -> retry policy   |
         |  * QUEUED far too long            -> XADD again (Redis data loss guard)    |
         |  * idle PEL entries               -> XAUTOCLAIM, re-XADD, XACK old         |
-        |  * stale worker heartbeats        -> mark worker dead                      |
+        |  * stale worker heartbeats        -> mark worker dead (rows only)          |
+        |  * empty consumers of gone workers idle > 24 h -> XGROUP DELCONSUMER       |
         +----------------------------------------------------------------------------+
 
    Failure path:  RUNNING --error--> RETRYING --backoff--> QUEUED --> RUNNING --...--> DEAD_LETTERED
@@ -112,7 +113,8 @@ Long-running process. Main loop:
 Side threads: a worker heartbeat (`workers.last_heartbeat_at` every 5 s) and a lease
 extender (`jobs.lease_expires_at` every `lease/3` while a handler runs). On
 `SIGTERM`/`SIGINT` the worker stops reading, finishes the in-flight job, commits,
-acks, marks itself `draining` then `dead`, deletes its consumer, and exits 0.
+acks, marks itself `draining`, deletes its consumer if nothing is pending for it,
+marks itself `dead`, and exits 0 (docs/03 section 3.9).
 
 One in-flight job per worker process in the first milestones (`COUNT 1`);
 horizontal scale is more processes. A thread pool with `COUNT n` is a later,
@@ -142,13 +144,15 @@ queueforge/
     job.py             # Job, NewJob, JobAttempt, DeadLetter dataclasses; JobStatus enum
     state_machine.py   # ALLOWED_TRANSITIONS, transition(), CLAIMABLE_STATUSES
     retry.py           # BackoffPolicy, decide_after_failure()
-    scheduling.py      # Sweep enum, DueJob
-    errors.py          # RetryableError, NonRetryableError, UnknownJobTypeError
+    scheduling.py      # Sweep enum, DueJob, ExpiredLease
+    errors.py          # RetryableError, NonRetryableError, UnknownJobTypeError, error payloads
     idempotency.py     # canonical JSON, request fingerprint
   services/
     jobs.py            # submit_job(), enqueue(), get_job(), list_jobs(), list_dead_letters()
-    execution.py       # JobStore protocol + SqlJobStore: claim, complete, fail (worker side)
+    execution.py       # JobStore protocol + SqlJobStore: claim, complete, fail, extend_lease,
+                       # heartbeat, worker registration and drain (worker side)
     sweeps.py          # SweepStore protocol + SqlSweepStore, sweep_batch(), run_sweep()
+    liveness.py        # expire_leases(), reclaim_idle(), mark_dead_workers(), prune_consumers()
   persistence/
     db.py              # engine, session factory
     models.py          # SQLAlchemy ORM models (JobRow, ...)
@@ -170,16 +174,16 @@ queueforge/
     pagination.py      # opaque keyset cursors
     deps.py            # session + queue dependencies
   worker/
-    main.py            # CLI entrypoint: queueforge-worker --queues default
-    loop.py            # read -> claim -> run -> record outcome (retry decision) -> ack
+    main.py            # CLI entrypoint: queueforge-worker --queues default; signal handling
+    loop.py            # read -> claim -> run -> record outcome (retry decision) -> ack; drain
     registry.py        # @job_handler("name") decorator, lookup
     context.py         # JobContext passed to handlers
     builtin_handlers.py  # echo, sleep, fail, flaky
-    heartbeat.py       # (M4) worker heartbeat + lease extension threads
-    shutdown.py        # (M4) signal handling, drain
+    heartbeat.py       # HeartbeatThread, LeaseKeeper
   scheduler/
     main.py            # CLI entrypoint: queueforge-scheduler
-    loop.py            # tick: pending, retry and queued-timeout sweeps
+    loop.py            # tick: lease expiry, pending/retry/queued-timeout sweeps, reclaim,
+                       # dead workers, consumer pruning
 tests/
   unit/                # no Docker: domain, backoff, state machine, fake queue
   integration/         # real Postgres + Redis via Compose: API, worker, scheduler

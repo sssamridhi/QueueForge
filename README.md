@@ -17,8 +17,8 @@ PyTest, k6, GitHub Actions.
 | M1 domain model, persistence, REST API, idempotency keys | done |
 | M2 Redis Streams queue and worker | done |
 | M3 retries, backoff, dead-letter queue, scheduler | done |
-| M4 heartbeats, leases, lost-job recovery, graceful shutdown | next |
-| M5 hardening, k6 load tests, docs | planned |
+| M4 heartbeats, leases, lost-job recovery, graceful shutdown | done |
+| M5 hardening, k6 load tests, docs | next |
 
 ## Quick start
 
@@ -143,6 +143,35 @@ Run a burst against the stack and verify each job ran exactly once:
 python scripts/burst.py --jobs 1000
 ```
 
+### Crashes and shutdown
+
+A running job holds a lease (`LEASE_SECONDS`, default 60). Its worker extends it
+every third of a lease while the handler runs, and heartbeats every
+`WORKER_HEARTBEAT_SECONDS`. If the worker dies, the lease runs out, and the
+scheduler records the attempt as `lost` and applies the retry policy, so the
+job is retried on another worker. A lost attempt counts towards `max_attempts`.
+Messages a dead worker read but never finished are reclaimed after one lease.
+A handler that might outlive its lease can watch `ctx.lease_lost`: once set,
+another worker may own the job and this result will be discarded.
+
+`SIGTERM` (`docker compose stop`) lets the worker finish the job in hand, record
+and acknowledge it, deregister, and exit 0. A second signal exits at once. The
+worker's `stop_grace_period` is 75 s, longer than the default lease.
+
+Kill workers at random during a 2000-job run and check every job still
+succeeds exactly once (a short lease makes recovery quick):
+
+```bash
+LEASE_SECONDS=10 docker compose up -d --build --scale worker=4
+```
+
+```bash
+python scripts/chaos.py --jobs 2000
+```
+
+Add `--services worker,scheduler,api` to kill schedulers and the API as well;
+one container is down at a time.
+
 ## Local development
 
 ```bash
@@ -215,3 +244,4 @@ PENDING -> QUEUED -> RUNNING -> SUCCEEDED
 - Exactly one worker claims a given attempt (compare-and-set in PostgreSQL, fenced by attempt number).
 - Handler execution is at-least-once. Handlers must be idempotent on `job_id`.
 - Every background loop is safe to run with multiple replicas.
+- A job whose worker dies is recovered once its lease expires; a stalled worker's late result is discarded, never written over its successor's.

@@ -1,17 +1,19 @@
 """Worker entrypoint: ``queueforge-worker [--queues default,emails] [--handlers mod1,mod2]``.
 
 SIGTERM and SIGINT ask the worker to stop: it finishes the message in hand,
-records and acks it, deregisters and exits 0. The full drain protocol
-(draining status, consumer removal, second-signal hard exit) arrives in M4.
+records and acks it, then drains (docs/03 section 3.9) and exits 0. A second
+signal exits at once with status 1; the job's lease expires and the scheduler
+recovers it.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import FrameType
 
 import structlog
@@ -33,6 +35,23 @@ def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def make_stop_handler(
+    stop: threading.Event, hard_exit: Callable[[int], object] = os._exit
+) -> Callable[[int, FrameType | None], None]:
+    """First signal: drain. Second signal: exit now, skipping cleanup."""
+
+    def handle(signum: int, _frame: FrameType | None) -> None:
+        name = signal.Signals(signum).name
+        if stop.is_set():
+            log.warning("worker.hard_exit", signal=name)
+            hard_exit(1)
+            return
+        log.info("worker.stop_requested", signal=name)
+        stop.set()
+
+    return handle
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     settings = get_settings()
     parser = argparse.ArgumentParser(prog="queueforge-worker", description=__doc__)
@@ -47,12 +66,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     redis = create_redis_client(settings)
     stop = threading.Event()
 
-    def request_stop(signum: int, _frame: FrameType | None) -> None:
-        log.info("worker.stop_requested", signal=signal.Signals(signum).name)
-        stop.set()
-
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
+    handler = make_stop_handler(stop)
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
 
     worker = Worker(
         WorkerConfig(
@@ -60,6 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             queues=_csv(args.queues),
             block_ms=settings.worker_block_ms,
             lease_seconds=settings.lease_seconds,
+            heartbeat_seconds=settings.worker_heartbeat_seconds,
             retry_policy=BackoffPolicy(
                 base_seconds=settings.backoff_base_seconds,
                 cap_seconds=settings.backoff_cap_seconds,

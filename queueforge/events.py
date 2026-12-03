@@ -31,6 +31,8 @@ WORKER_STARTED = "worker.started"
 WORKER_HEARTBEAT = "worker.heartbeat"
 WORKER_DRAINING = "worker.draining"
 WORKER_STOPPED = "worker.stopped"
+WORKER_REVIVED = "worker.revived"
+WORKER_MARKED_DEAD = "worker.marked_dead"
 
 SCHEDULER_STARTED = "scheduler.started"
 SCHEDULER_STOPPED = "scheduler.stopped"
@@ -41,6 +43,7 @@ SCHEDULER_RECLAIMED = "scheduler.reclaimed"
 
 REDIS_RECONNECT = "redis.reconnect"
 QUEUE_ACK_FAILED = "queue.ack_failed"
+CONSUMER_PRUNED = "queue.consumer_pruned"
 DB_RETRY = "db.retry"
 
 MIGRATIONS_APPLIED = "db.migrations_applied"

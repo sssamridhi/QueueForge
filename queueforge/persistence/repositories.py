@@ -26,7 +26,7 @@ from queueforge.domain.job import (
     WorkerStatus,
 )
 from queueforge.domain.retry import RetryDecision
-from queueforge.domain.scheduling import DueJob, Sweep
+from queueforge.domain.scheduling import DueJob, ExpiredLease, Sweep
 from queueforge.domain.state_machine import CLAIMABLE_STATUSES, transition
 from queueforge.persistence.models import DeadLetterRow, JobAttemptRow, JobRow, WorkerRow
 
@@ -357,6 +357,35 @@ def complete_job(
     )
 
 
+def _failure_values(decision: RetryDecision, error: dict[str, Any]) -> dict[str, object]:
+    """Job columns for a failed attempt under ``decision``."""
+    values: dict[str, object] = {"last_error": error}
+    if decision.status is JobStatus.RETRYING:
+        if decision.delay_seconds is None:
+            raise ValueError("a RETRYING decision needs a delay")
+        # The caller drew the jitter; Postgres sets the deadline (R9).
+        delay = literal(timedelta(seconds=decision.delay_seconds), Interval)
+        values["scheduled_at"] = func.now() + delay
+    else:
+        values["finished_at"] = func.now()
+    return values
+
+
+def _insert_dead_letter(
+    session: Session, job: Job, decision: RetryDecision, error: dict[str, Any]
+) -> None:
+    session.execute(
+        pg_insert(DeadLetterRow).values(
+            job_id=job.id,
+            queue=job.queue,
+            job_type=job.job_type,
+            reason=decision.dead_letter_reason or "unknown",
+            attempts=job.attempts,
+            final_error=error,
+        )
+    )
+
+
 def fail_job(
     session: Session,
     job_id: uuid.UUID,
@@ -372,16 +401,6 @@ def fail_job(
     job is dead-lettered, its ``dead_letters`` row. If the fence matches nothing
     the lease was lost and none of it is written.
     """
-    job_values: dict[str, object] = {"last_error": error}
-    if decision.status is JobStatus.RETRYING:
-        if decision.delay_seconds is None:
-            raise ValueError("a RETRYING decision needs a delay")
-        # The worker drew the jitter; Postgres sets the deadline (R9).
-        delay = literal(timedelta(seconds=decision.delay_seconds), Interval)
-        job_values["scheduled_at"] = func.now() + delay
-    else:
-        job_values["finished_at"] = func.now()
-
     job = _finish(
         session,
         job_id=job_id,
@@ -389,22 +408,35 @@ def fail_job(
         worker_id=worker_id,
         target=decision.status,
         outcome=AttemptOutcome.FAILED,
-        job_values=job_values,
+        job_values=_failure_values(decision, error),
         attempt_error=error,
         counter="failed_count",
     )
     if job is not None and decision.status is JobStatus.DEAD_LETTERED:
-        session.execute(
-            pg_insert(DeadLetterRow).values(
-                job_id=job.id,
-                queue=job.queue,
-                job_type=job.job_type,
-                reason=decision.dead_letter_reason or "unknown",
-                attempts=job.attempts,
-                final_error=error,
-            )
-        )
+        _insert_dead_letter(session, job, decision, error)
     return job
+
+
+def extend_lease(
+    session: Session, job_id: uuid.UUID, *, attempt: int, worker_id: str, lease: timedelta
+) -> bool:
+    """Push the lease out by ``lease`` from now. False means the lease is gone (R7, R8).
+
+    Deliberately does not require the old lease to be unexpired: reviving a
+    lease nobody has reclaimed yet is harmless (R15, docs/06 M4).
+    """
+    result = session.execute(
+        update(JobRow)
+        .where(
+            JobRow.id == job_id,
+            JobRow.status == JobStatus.RUNNING,
+            JobRow.locked_by == worker_id,
+            JobRow.attempts == attempt,
+        )
+        .values(lease_expires_at=func.now() + lease),
+        execution_options={"synchronize_session": False},
+    )
+    return int(result.rowcount) == 1  # type: ignore[attr-defined]
 
 
 # --- Workers ----------------------------------------------------------------------
@@ -439,6 +471,134 @@ def mark_worker_stopped(session: Session, worker_id: str) -> None:
         .where(WorkerRow.id == worker_id)
         .values(status=WorkerStatus.DEAD, stopped_at=func.now(), current_job_id=None)
     )
+
+
+def mark_worker_draining(session: Session, worker_id: str) -> None:
+    session.execute(
+        update(WorkerRow)
+        .where(WorkerRow.id == worker_id, WorkerRow.status == WorkerStatus.ALIVE)
+        .values(status=WorkerStatus.DRAINING)
+    )
+
+
+def heartbeat(session: Session, worker_id: str) -> str:
+    """Refresh ``last_heartbeat_at``. Returns ``"ok"``, ``"revived"`` when the
+    dead-worker sweep had declared this live worker dead, or ``"missing"``."""
+    beat = session.execute(
+        update(WorkerRow)
+        .where(WorkerRow.id == worker_id, WorkerRow.status != WorkerStatus.DEAD)
+        .values(last_heartbeat_at=func.now())
+    )
+    if int(beat.rowcount):  # type: ignore[attr-defined]
+        return "ok"
+    revived = session.execute(
+        update(WorkerRow)
+        .where(WorkerRow.id == worker_id, WorkerRow.status == WorkerStatus.DEAD)
+        .values(status=WorkerStatus.ALIVE, stopped_at=None, last_heartbeat_at=func.now())
+    )
+    return "revived" if int(revived.rowcount) else "missing"  # type: ignore[attr-defined]
+
+
+def mark_dead_workers(session: Session, *, dead_after: timedelta) -> list[str]:
+    """Workers whose heartbeat is older than ``dead_after`` become ``dead`` (R12).
+
+    Only the workers table changes. Jobs belong to their lease, not to a worker
+    row: a worker wrongly declared dead keeps its job until the lease expires.
+    """
+    return list(
+        session.scalars(
+            update(WorkerRow)
+            .where(
+                WorkerRow.status.in_([WorkerStatus.ALIVE, WorkerStatus.DRAINING]),
+                WorkerRow.last_heartbeat_at < func.now() - literal(dead_after, Interval),
+            )
+            .values(status=WorkerStatus.DEAD, stopped_at=func.now(), current_job_id=None)
+            .returning(WorkerRow.id)
+        )
+    )
+
+
+def live_worker_ids(session: Session, worker_ids: Sequence[str]) -> set[str]:
+    if not worker_ids:
+        return set()
+    return set(
+        session.scalars(
+            select(WorkerRow.id).where(
+                WorkerRow.id.in_(list(worker_ids)),
+                WorkerRow.status.in_([WorkerStatus.ALIVE, WorkerStatus.DRAINING]),
+            )
+        )
+    )
+
+
+# --- Lease expiry (docs/06 M4) ------------------------------------------------------
+
+
+def lock_expired_leases(session: Session, *, limit: int) -> list[ExpiredLease]:
+    """Lock RUNNING jobs whose lease has expired, oldest expiry first (R13)."""
+    rows = session.execute(
+        select(JobRow.id, JobRow.attempts, JobRow.max_attempts, JobRow.locked_by)
+        .where(JobRow.status == JobStatus.RUNNING, JobRow.lease_expires_at < func.now())
+        .order_by(JobRow.lease_expires_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    ).all()
+    return [
+        ExpiredLease(
+            id=row.id, attempts=row.attempts, max_attempts=row.max_attempts, locked_by=row.locked_by
+        )
+        for row in rows
+    ]
+
+
+def expire_lease(
+    session: Session, lease: ExpiredLease, *, decision: RetryDecision, error: dict[str, Any]
+) -> Job | None:
+    """Record attempt ``lease.attempts`` as lost and apply ``decision``.
+
+    Fenced on the attempt and on the lease still being expired, so a worker that
+    extended or finished in the meantime wins and this writes nothing (R13, R15).
+    """
+    transition(JobStatus.RUNNING, decision.status)
+    row = session.scalars(
+        update(JobRow)
+        .where(
+            JobRow.id == lease.id,
+            JobRow.status == JobStatus.RUNNING,
+            JobRow.attempts == lease.attempts,
+            JobRow.lease_expires_at < func.now(),
+        )
+        .values(
+            status=decision.status,
+            locked_by=None,
+            locked_at=None,
+            lease_expires_at=None,
+            **_failure_values(decision, error),
+        )
+        .returning(JobRow),
+        execution_options={"synchronize_session": False},
+    ).one_or_none()
+    if row is None:
+        return None
+    session.execute(
+        update(JobAttemptRow)
+        .where(
+            JobAttemptRow.job_id == lease.id,
+            JobAttemptRow.attempt_number == lease.attempts,
+            JobAttemptRow.outcome == AttemptOutcome.RUNNING,
+        )
+        .values(outcome=AttemptOutcome.LOST, error=error, finished_at=func.now())
+    )
+    if lease.locked_by is not None:
+        session.execute(
+            update(WorkerRow)
+            .where(WorkerRow.id == lease.locked_by, WorkerRow.current_job_id == lease.id)
+            .values(current_job_id=None)
+        )
+    job = to_job(row)
+    if decision.status is JobStatus.DEAD_LETTERED:
+        _insert_dead_letter(session, job, decision, error)
+    return job
 
 
 # --- Scheduler sweeps (docs/06 M3) -----------------------------------------------

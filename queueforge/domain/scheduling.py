@@ -47,3 +47,13 @@ class DueJob:
     @property
     def next_attempt(self) -> int:
         return self.attempts + 1
+
+
+@dataclass(frozen=True)
+class ExpiredLease:
+    """A RUNNING job whose lease ran out: its attempt is lost (docs/04 section 4.1)."""
+
+    id: uuid.UUID
+    attempts: int
+    max_attempts: int
+    locked_by: str | None

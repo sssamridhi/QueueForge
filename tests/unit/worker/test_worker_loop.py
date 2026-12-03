@@ -454,7 +454,7 @@ def test_run_registers_processes_and_deregisters(
     thread.join(timeout=5)
 
     assert not thread.is_alive()
-    assert journal == ["register", "claim", "complete", "ack", "deregister"]
+    assert journal == ["register", "claim", "complete", "ack", "draining", "deregister"]
     assert store.jobs[job_id].status is JobStatus.SUCCEEDED
     assert store.workers["w-test"] == "dead"
 

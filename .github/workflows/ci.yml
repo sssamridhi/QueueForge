@@ -111,6 +111,19 @@ jobs:
         run: python3 scripts/burst.py --jobs 300 --concurrency 16 --timeout 120
       - name: Retries with backoff, then the dead-letter queue (two schedulers)
         run: python3 scripts/retry_demo.py --timeout 90
+      - name: Chaos, killing a random worker, scheduler or API every 2 s (10 s lease)
+        run: |
+          LEASE_SECONDS=10 docker compose up -d --scale worker=4 --wait worker scheduler
+          python3 scripts/chaos.py --jobs 500 --seed 1 --timeout 400 --services worker,scheduler,api
+      - name: SIGTERM drains every worker and exits 0
+        run: |
+          set -eu
+          docker compose stop worker
+          for id in $(docker compose ps -a -q worker); do
+            code=$(docker inspect -f '{{.State.ExitCode}}' "$id")
+            echo "$id exited $code"
+            test "$code" = 0
+          done
       - name: Logs and teardown
         if: always()
         run: |
