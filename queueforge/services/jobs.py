@@ -15,7 +15,14 @@ from queueforge import events
 from queueforge.domain.idempotency import request_fingerprint
 from queueforge.domain.job import Job, JobAttempt, JobStatus, NewJob
 from queueforge.persistence import repositories
-from queueforge.persistence.repositories import JobFilter, JobPage, KeysetPosition
+from queueforge.persistence.repositories import (
+    DeadLetterFilter,
+    DeadLetterPage,
+    DeadLetterPosition,
+    JobFilter,
+    JobPage,
+    KeysetPosition,
+)
 from queueforge.queue.protocol import Queue, QueueUnavailableError
 
 log = structlog.get_logger("queueforge.services.jobs")
@@ -143,3 +150,14 @@ def list_jobs(
 ) -> JobPage:
     with session.begin():
         return repositories.list_jobs(session, job_filter, limit=limit, after=after)
+
+
+def list_dead_letters(
+    session: Session,
+    dl_filter: DeadLetterFilter,
+    *,
+    limit: int,
+    after: DeadLetterPosition | None,
+) -> DeadLetterPage:
+    with session.begin():
+        return repositories.list_dead_letters(session, dl_filter, limit=limit, after=after)

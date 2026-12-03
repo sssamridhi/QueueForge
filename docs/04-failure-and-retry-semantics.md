@@ -127,7 +127,7 @@ whether the handler may run more than once.
 | 5 | Worker dies after outcome commit, before `XACK` | Terminal or `RETRYING`; message idle in PEL | `XAUTOCLAIM`, re-publish, CAS rejects, `XACK` | No |
 | 6 | Worker alive but lease expired (slow job, starved lease thread) | Second worker claims attempt `n+1` while first still runs `n` | First worker's outcome write is fenced (0 rows); it logs `job.lease_lost` and discards its result | **Yes.** Concurrent execution. This is the at-least-once boundary. |
 | 7 | Scheduler dies mid-tick | Some due jobs enqueued, some not | Each job is its own transaction; next tick (any replica) continues | No |
-| 8 | Scheduler dies after `XADD`, before marking `QUEUED` | `RETRYING`/`PENDING` row + message | Worker CAS rejects `RETRYING` and acks; next tick re-publishes and marks `QUEUED` | No, one wasted delivery |
+| 8 | Scheduler dies after `XADD`, before marking `QUEUED` | `RETRYING`/`PENDING` row + message | Worker claims from `RETRYING`/`PENDING` (attempt fence holds); next tick finds nothing due | No |
 | 9 | Redis unreachable | API: `202`, jobs `PENDING`. Workers: reconnect loop. Scheduler: Postgres-only sweeps continue | Pending-sweep drains the backlog when Redis returns | No |
 | 10 | Redis restarted with data loss | `QUEUED` rows with no message; PEL gone | Queued-timeout sweep (10 min) re-publishes | No |
 | 11 | Postgres unreachable | API `503`. Worker: cannot claim, so it does **not** ack, sleeps with backoff, retries; message stays in PEL. Worker holding a finished job retries the outcome write for up to one lease interval | Postgres returns | Possible for a job whose outcome write ultimately failed (becomes case 4) |
@@ -144,7 +144,7 @@ a test that reproduces it.
 | # | Race | Consequence if unhandled | Mitigation |
 |---|---|---|---|
 | R1 | API's `UPDATE -> QUEUED` lands *after* a worker has already claimed, finished and written `SUCCEEDED` | Lost update: `SUCCEEDED` overwritten with `QUEUED`, job runs again | Every status write is conditional: `WHERE status = 'PENDING'`. Zero rows is fine. |
-| R2 | Same message delivered to two workers (reclaim or re-publish while the original consumer is fine) | Two workers run the same attempt | CAS claim: only one `UPDATE` matches `status IN (PENDING,QUEUED) AND attempts = a-1`. Backstop: `UNIQUE (job_id, attempt_number)`. |
+| R2 | Same message delivered to two workers (reclaim or re-publish while the original consumer is fine) | Two workers run the same attempt | CAS claim: only one `UPDATE` matches `status IN (PENDING,QUEUED,RETRYING) AND attempts = a-1`. Backstop: `UNIQUE (job_id, attempt_number)`. |
 | R3 | Stale message from attempt `n` arrives after attempt `n+1` was enqueued | Old attempt restarts a job that has moved on | Fencing token: `attempts = a-1` fails because `attempts` is already `n`. |
 | R4 | Two scheduler replicas pick up the same due job | Double `XADD`, or both mark it | `SELECT ... FOR UPDATE SKIP LOCKED` in batches of 100; the second replica skips locked rows. Even if a duplicate `XADD` slipped through, CAS rejects the second delivery. |
 | R5 | Two `POST /jobs` with the same `Idempotency-Key` arrive concurrently | Two jobs created | Partial unique index with `INSERT ... ON CONFLICT DO NOTHING RETURNING`: the second insert waits on the first, returns no row, and re-reads the winner. Same fingerprint `200`, different `422`. |
@@ -156,6 +156,7 @@ a test that reproduces it.
 | R11 | Stop signal arrives while `XREADGROUP` is blocked and then returns a message | Message abandoned in PEL until reclaimed | Loop checks the stop flag before reading, never after. A message that was read is always claimed-and-run or rejected-and-acked before exit. |
 | R12 | Worker restarts with the same hostname and PID | Confuses its own old `workers` row and Redis consumer PEL with the new instance | Worker id includes 8 random hex chars; old row is marked dead by the heartbeat sweep, old consumer is pruned. |
 | R13 | Scheduler lease sweep and worker outcome write race on the same job at the exact expiry instant | Both try to close the attempt | Both are fenced on `status='RUNNING'`; exactly one `UPDATE` matches. Whichever wins is correct: if the worker wins, the job is done; if the scheduler wins, the worker discards its result. |
+| R14 | A worker reads a message the scheduler published but whose `QUEUED` commit has not landed (the retry sweep publishes a whole batch before committing) | The claim's predicate fails against the worker's snapshot (`RETRYING`) without waiting for the row lock; the message is acked as stale and the job sits `QUEUED` with no message until the queued-timeout sweep | The claim accepts `RETRYING` (as it accepts `PENDING`), still fenced by attempt number; it then waits on the sweep's lock and claims the committed `QUEUED` row. Found during M3 analysis (docs/06). |
 
 ## 4.8 Idempotent submission
 

@@ -15,6 +15,7 @@ from queueforge.domain.job import (
     MAX_PAYLOAD_BYTES,
     MIN_MAX_ATTEMPTS,
     AttemptOutcome,
+    DeadLetter,
     Job,
     JobAttempt,
     JobStatus,
@@ -105,6 +106,28 @@ class JobDetailOut(JobOut):
     def from_domain_with_attempts(cls, job: Job, attempts: list[JobAttempt]) -> JobDetailOut:
         base = JobOut.from_domain(job).model_dump()
         return cls(**base, attempt_history=[AttemptOut.from_domain(a) for a in attempts])
+
+
+class DeadLetterOut(BaseModel):
+    id: int
+    job_id: uuid.UUID
+    queue: str
+    job_type: str
+    reason: str = Field(description="Why the job was dead-lettered, e.g. `max_attempts_exceeded`.")
+    attempts: int
+    final_error: dict[str, Any] | None = None
+    dead_lettered_at: datetime
+
+    @classmethod
+    def from_domain(cls, entry: DeadLetter) -> DeadLetterOut:
+        return cls.model_validate(entry, from_attributes=True)
+
+
+class DeadLetterListOut(BaseModel):
+    items: list[DeadLetterOut]
+    next_cursor: str | None = Field(
+        default=None, description="Pass as `cursor` to get the next page. Absent on the last page."
+    )
 
 
 class JobListOut(BaseModel):

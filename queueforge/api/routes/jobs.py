@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 
 from queueforge.api.deps import get_queue, get_session, get_settings
 from queueforge.api.errors import ApiError
-from queueforge.api.pagination import InvalidCursorError, decode_cursor, encode_cursor
+from queueforge.api.pagination import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    InvalidCursorError,
+    decode_cursor,
+    encode_cursor,
+)
 from queueforge.api.schemas import (
     ErrorOut,
     JobCreate,
@@ -23,9 +29,6 @@ from queueforge.queue.protocol import Queue
 from queueforge.services import jobs as job_service
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
-
-MAX_PAGE_SIZE = 200
-DEFAULT_PAGE_SIZE = 50
 
 
 @router.post(

@@ -181,13 +181,13 @@ second time, and both events should remain visible. "Currently in the DLQ" is
     |            |            |
     |            |            +----> DEAD_LETTERED --(replay, later)--> QUEUED
     |            |
-    +------------+  (PENDING -> RUNNING is also legal: see claim CAS)
+    +------------+  (PENDING -> RUNNING and RETRYING -> RUNNING are also legal: see claim CAS)
 ```
 
 | From | To | Triggered by | Guard in `WHERE` clause |
 |---|---|---|---|
 | `PENDING` | `QUEUED` | API after `XADD`; scheduler pending-sweep | `status='PENDING'` |
-| `PENDING`, `QUEUED` | `RUNNING` | Worker CAS claim | `status IN ('PENDING','QUEUED') AND attempts = msg.attempt - 1` |
+| `PENDING`, `QUEUED`, `RETRYING` | `RUNNING` | Worker CAS claim | `status IN ('PENDING','QUEUED','RETRYING') AND attempts = msg.attempt - 1` |
 | `RUNNING` | `SUCCEEDED` | Worker | `status='RUNNING' AND locked_by=me AND attempts=n` |
 | `RUNNING` | `FAILED` | Worker (`NonRetryableError`) | same |
 | `RUNNING` | `RETRYING` | Worker (retryable, `attempts < max_attempts`) | same |

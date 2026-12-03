@@ -16,8 +16,8 @@ PyTest, k6, GitHub Actions.
 | M0 skeleton, config, logging, `/health`, Compose, CI | done |
 | M1 domain model, persistence, REST API, idempotency keys | done |
 | M2 Redis Streams queue and worker | done |
-| M3 retries, backoff, dead-letter queue, scheduler | next |
-| M4 heartbeats, leases, lost-job recovery, graceful shutdown | planned |
+| M3 retries, backoff, dead-letter queue, scheduler | done |
+| M4 heartbeats, leases, lost-job recovery, graceful shutdown | next |
 | M5 hardening, k6 load tests, docs | planned |
 
 ## Quick start
@@ -53,6 +53,7 @@ curl -s -X POST http://localhost:8000/jobs -H "Content-Type: application/json" -
 | `200 OK` with `Idempotent-Replayed: true` | Same key and same body as an earlier request: the original job is returned, nothing new is created. |
 | `422` with code `idempotency_key_reused` | Same key, different body. `details.existing_job_id` names the original job. |
 | `422` with `detail` list | The body failed validation. |
+| `503` with `Retry-After` | The database is unavailable. Retry; with the same `Idempotency-Key` a retry can never create a duplicate. |
 
 A worker picks the job up within milliseconds. `echo` is a built-in handler that
 returns its payload as the result; see [Workers and handlers](#workers-and-handlers).
@@ -68,6 +69,13 @@ List jobs, newest first. Filters combine; `status` may repeat. Follow
 
 ```bash
 curl -s "http://localhost:8000/jobs?status=SUCCEEDED&status=FAILED&job_type=echo&limit=50"
+```
+
+Jobs whose retries ran out land in the dead-letter queue, newest first, with
+their final error (paginate with `next_cursor`, filter with `job_type` and `queue`):
+
+```bash
+curl -s "http://localhost:8000/dead-letters?limit=20"
 ```
 
 Application errors share one shape:
@@ -106,8 +114,28 @@ imports them at startup. A job whose type has no handler fails with
 | `fail` | `{"retryable": true, "message": "..."}` | Raises a retryable or non-retryable error. |
 | `flaky` | `{"fail_times": 2}` | Fails the first N attempts, then succeeds. |
 
-Until M3 lands, every failure is final (`FAILED`); retries, backoff and the
-dead-letter queue come next.
+### Failures and retries
+
+| The handler... | The job becomes |
+|---|---|
+| returns | `SUCCEEDED`, with the return value as `result` |
+| raises `NonRetryableError` (or the job type has no handler) | `FAILED`, at once |
+| raises anything else, with attempts left | `RETRYING`, then `QUEUED` again after the backoff |
+| raises anything else on its last attempt | `DEAD_LETTERED`, listed by `GET /dead-letters` |
+
+Backoff is exponential with equal jitter: after failure *n* the job waits a
+random delay between half of and the full `min(BACKOFF_CAP_SECONDS,
+BACKOFF_BASE_SECONDS * 2^(n-1))`. With the defaults (2 s base, 300 s cap) that is
+1 to 2 s, then 2 to 4 s, 4 to 8 s and so on. `max_attempts` (default 5, up to 50)
+is set per job at submit time.
+
+The `scheduler` service (two replicas in Compose; any number is safe) re-publishes
+retries when their backoff ends, jobs the API could not publish (Redis down, or
+the API crashed), and `QUEUED` jobs whose message Redis lost. See it work:
+
+```bash
+python scripts/retry_demo.py
+```
 
 Run a burst against the stack and verify each job ran exactly once:
 
@@ -137,6 +165,10 @@ docker compose up -d postgres redis && .venv/Scripts/queueforge-migrate upgrade
 
 ```bash
 .venv/Scripts/queueforge-worker --queues default
+```
+
+```bash
+.venv/Scripts/queueforge-scheduler
 ```
 
 Checks, exactly as CI runs them:

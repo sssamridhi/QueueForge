@@ -48,6 +48,12 @@ class Settings(BaseSettings):
     pending_grace_seconds: int = Field(default=10, ge=1)
     queued_timeout_seconds: int = Field(default=600, ge=1)
     scheduler_tick_seconds: float = Field(default=1.0, gt=0)
+    scheduler_batch_size: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description="Jobs locked per sweep transaction; workers claiming them wait for it.",
+    )
 
     # --- Worker -----------------------------------------------------------------
     worker_queues: str = Field(

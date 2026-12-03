@@ -60,19 +60,29 @@ UPDATE jobs
        lease_expires_at = now() + :lease_interval,
        started_at = COALESCE(started_at, now())
  WHERE id = :job_id
-   AND status IN ('PENDING', 'QUEUED')
+   AND status IN ('PENDING', 'QUEUED', 'RETRYING')
    AND attempts = :message_attempt - 1
 RETURNING *;
 ```
 
 | Row state when the message arrives | Rows updated | Worker action | How this state arises |
 |---|---|---|---|
-| `QUEUED` (or `PENDING`), `attempts = a-1` | 1 | Run the job. | Normal first delivery, or redelivery of a message whose first consumer died before claiming. |
+| `QUEUED` (or `PENDING` or `RETRYING`), `attempts = a-1` | 1 | Run the job. | Normal first delivery, or redelivery of a message whose first consumer died before claiming. `PENDING` and `RETRYING` mean the publisher's `QUEUED` commit has not landed yet, or never will (it crashed). |
 | `QUEUED`, `attempts != a-1` | 0 | `XACK`, log `job.stale_delivery`. | Message from an older attempt arrived after the job was retried and re-enqueued for a newer attempt. |
 | `RUNNING` | 0 | `XACK`, log `job.duplicate_delivery`. | Same attempt delivered twice (scheduler re-published while a worker was already on it). |
-| `RETRYING` | 0 | `XACK`, log `job.stale_delivery`. | Old message for a job now waiting out its backoff. |
+| `RETRYING`, `attempts != a-1` | 0 | `XACK`, log `job.stale_delivery`. | Old message for a job now waiting out its backoff. |
 | `SUCCEEDED` / `FAILED` / `DEAD_LETTERED` | 0 | `XACK`, log `job.stale_delivery`. | Worker committed the outcome but died before `XACK`; the message was later reclaimed. |
 | Row missing | 0 | `XACK`, log at ERROR. | Should be impossible because the API commits before `XADD`. Logged loudly so a bug here is visible. |
+
+Why the claim accepts the pre-`QUEUED` statuses: every publisher (the API, each
+scheduler sweep) publishes first and commits `QUEUED` afterwards, so a fast
+worker can see the message while the row still shows the old status. If the
+claim only matched `QUEUED`, Postgres would evaluate the predicate against the
+worker's snapshot, find no match, and never wait for the publisher's row lock;
+the message would be rejected and acked, and the job left `QUEUED` with no
+message until the queued-timeout sweep (R14 in docs/04). Accepting the old
+status is safe because the attempt fence still applies, and a message for
+attempt `a` only exists once its publisher decided the job was due.
 
 The `UNIQUE (job_id, attempt_number)` constraint on `job_attempts` is the backstop:
 if the CAS were ever bypassed, the second worker's attempt insert fails before any

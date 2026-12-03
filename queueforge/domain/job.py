@@ -108,3 +108,19 @@ class JobAttempt:
     error: dict[str, Any] | None
     started_at: datetime
     finished_at: datetime | None
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    """A job that exhausted its retries (docs/04 section 4.5). ``replayed_at`` is
+    set when an operator replays it; until then the entry is active."""
+
+    id: int
+    job_id: uuid.UUID
+    queue: str
+    job_type: str
+    reason: str
+    attempts: int
+    final_error: dict[str, Any] | None
+    dead_lettered_at: datetime
+    replayed_at: datetime | None

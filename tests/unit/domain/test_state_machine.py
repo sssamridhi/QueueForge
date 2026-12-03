@@ -28,6 +28,7 @@ EXPECTED_LEGAL = {
     (S.RUNNING, S.RETRYING),
     (S.RUNNING, S.DEAD_LETTERED),
     (S.RETRYING, S.QUEUED),
+    (S.RETRYING, S.RUNNING),
     (S.DEAD_LETTERED, S.QUEUED),
 }
 ALL_PAIRS = list(itertools.product(JobStatus, JobStatus))
@@ -62,8 +63,10 @@ def test_terminal_statuses_have_no_way_out_except_replay_from_dead_letter() -> N
     assert {s for s in JobStatus if s.is_terminal} == TERMINAL_STATUSES
 
 
-def test_only_pending_and_queued_are_claimable() -> None:
-    assert sources_of(S.RUNNING) == CLAIMABLE_STATUSES == {S.PENDING, S.QUEUED}
+def test_every_status_a_publisher_leaves_behind_is_claimable() -> None:
+    """Publishers publish before committing QUEUED, so the claim must also accept the
+    status they publish from: PENDING (API, pending sweep) and RETRYING (retry sweep)."""
+    assert sources_of(S.RUNNING) == CLAIMABLE_STATUSES == {S.PENDING, S.QUEUED, S.RETRYING}
 
 
 def test_sources_of_matches_the_sql_guards_in_the_design() -> None:

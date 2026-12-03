@@ -23,14 +23,17 @@ ALLOWED_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {
     # have been lost (docs/03 section 3.7); it refreshes updated_at only.
     S.QUEUED: frozenset({S.RUNNING, S.QUEUED}),
     S.RUNNING: frozenset({S.SUCCEEDED, S.FAILED, S.RETRYING, S.DEAD_LETTERED}),
-    S.RETRYING: frozenset({S.QUEUED}),
+    # RETRYING -> RUNNING for the same reason as PENDING -> RUNNING: the retry
+    # sweep publishes before it commits QUEUED, and a fast worker must be able to
+    # claim in between (R14). The attempt fence keeps it from starting early.
+    S.RETRYING: frozenset({S.QUEUED, S.RUNNING}),
     # Operator replay (later milestone).
     S.DEAD_LETTERED: frozenset({S.QUEUED}),
     S.SUCCEEDED: frozenset(),
     S.FAILED: frozenset(),
 }
 
-CLAIMABLE_STATUSES: frozenset[JobStatus] = frozenset({S.PENDING, S.QUEUED})
+CLAIMABLE_STATUSES: frozenset[JobStatus] = frozenset({S.PENDING, S.QUEUED, S.RETRYING})
 
 
 class InvalidTransitionError(Exception):

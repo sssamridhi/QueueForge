@@ -137,41 +137,49 @@ queueforge/
   config.py            # pydantic-settings: DATABASE_URL, REDIS_URL, lease/grace tunables
   logging.py           # structlog JSON, context binding (job_id, attempt, worker_id)
   events.py            # log event names, asserted on by tests
+  identity.py          # process ids for workers and schedulers ({host}-{pid}-{hex})
   domain/
-    job.py             # Job, NewJob, JobAttempt dataclasses; JobStatus enum
+    job.py             # Job, NewJob, JobAttempt, DeadLetter dataclasses; JobStatus enum
     state_machine.py   # ALLOWED_TRANSITIONS, transition(), CLAIMABLE_STATUSES
     retry.py           # BackoffPolicy, decide_after_failure()
+    scheduling.py      # Sweep enum, DueJob
     errors.py          # RetryableError, NonRetryableError, UnknownJobTypeError
     idempotency.py     # canonical JSON, request fingerprint
   services/
-    jobs.py            # submit_job(), get_job(), list_jobs(); later enqueue()
+    jobs.py            # submit_job(), enqueue(), get_job(), list_jobs(), list_dead_letters()
+    execution.py       # JobStore protocol + SqlJobStore: claim, complete, fail (worker side)
+    sweeps.py          # SweepStore protocol + SqlSweepStore, sweep_batch(), run_sweep()
   persistence/
     db.py              # engine, session factory
     models.py          # SQLAlchemy ORM models (JobRow, ...)
-    repositories.py    # insert_job(), list_jobs(); later claim_job(), finish_job(), sweeps
+    repositories.py    # every SQL statement: insert, claim, finish, sweeps, dead letters
     migrate.py         # queueforge-migrate CLI (Alembic configured in code)
     migrations/        # Alembic environment and versions, shipped in the package
   queue/
     protocol.py        # Queue protocol + Message dataclass
     redis_streams.py   # Redis Streams adapter
+    redis_client.py    # client construction (no implicit retries), ping
     memory.py          # in-memory fake for unit tests
   api/
     app.py             # FastAPI factory, lifespan (engine + redis pool)
     routes/jobs.py     # POST /jobs, GET /jobs/{id}, GET /jobs
+    routes/dead_letters.py  # GET /dead-letters
     routes/health.py
     schemas.py         # request/response models
-    errors.py          # {"error": {code, message, details}} envelope
+    errors.py          # {"error": {code, message, details}} envelope; database errors -> 503
     pagination.py      # opaque keyset cursors
     deps.py            # session + queue dependencies
   worker/
     main.py            # CLI entrypoint: queueforge-worker --queues default
-    loop.py            # read -> claim -> run -> finish -> ack
+    loop.py            # read -> claim -> run -> record outcome (retry decision) -> ack
     registry.py        # @job_handler("name") decorator, lookup
-    heartbeat.py       # worker heartbeat + lease extension threads
-    shutdown.py        # signal handling, drain
+    context.py         # JobContext passed to handlers
+    builtin_handlers.py  # echo, sleep, fail, flaky
+    heartbeat.py       # (M4) worker heartbeat + lease extension threads
+    shutdown.py        # (M4) signal handling, drain
   scheduler/
-    main.py            # CLI entrypoint
-    sweeps.py          # one function per sweep
+    main.py            # CLI entrypoint: queueforge-scheduler
+    loop.py            # tick: pending, retry and queued-timeout sweeps
 tests/
   unit/                # no Docker: domain, backoff, state machine, fake queue
   integration/         # real Postgres + Redis via Compose: API, worker, scheduler
@@ -244,13 +252,14 @@ UPDATE jobs
        lease_expires_at = now() + :lease_interval,
        started_at = COALESCE(started_at, now())
  WHERE id = :job_id
-   AND status IN ('PENDING', 'QUEUED')
+   AND status IN ('PENDING', 'QUEUED', 'RETRYING')
    AND attempts = :message_attempt - 1
 RETURNING *;
 ```
 
-`PENDING` is accepted because a delivered message is proof the job is in the
-stream even if the API crashed before writing `QUEUED`.
+`PENDING` and `RETRYING` are accepted because a delivered message is proof the job
+is in the stream even if its publisher (the API, or the scheduler's retry sweep)
+has not committed `QUEUED` yet, or crashed before doing so (docs/03 section 3.4).
 
 ```sql
 -- step 5: outcome (fenced by owner and attempt; zero rows = lease was lost)

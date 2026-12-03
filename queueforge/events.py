@@ -8,6 +8,7 @@ from __future__ import annotations
 
 API_STARTED = "api.started"
 API_STOPPED = "api.stopped"
+API_DATABASE_UNAVAILABLE = "api.database_unavailable"
 
 JOB_SUBMITTED = "job.submitted"
 JOB_IDEMPOTENT_REPLAY = "job.idempotent_replay"
@@ -31,7 +32,11 @@ WORKER_HEARTBEAT = "worker.heartbeat"
 WORKER_DRAINING = "worker.draining"
 WORKER_STOPPED = "worker.stopped"
 
+SCHEDULER_STARTED = "scheduler.started"
+SCHEDULER_STOPPED = "scheduler.stopped"
 SCHEDULER_TICK = "scheduler.tick"
+SCHEDULER_SWEPT = "scheduler.swept"
+SCHEDULER_SWEEP_DEFERRED = "scheduler.sweep_deferred"
 SCHEDULER_RECLAIMED = "scheduler.reclaimed"
 
 REDIS_RECONNECT = "redis.reconnect"

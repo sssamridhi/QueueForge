@@ -15,7 +15,7 @@ from fastapi import FastAPI
 
 from queueforge import __version__, events
 from queueforge.api.errors import install_error_handlers
-from queueforge.api.routes import health, jobs
+from queueforge.api.routes import dead_letters, health, jobs
 from queueforge.config import Settings, get_settings
 from queueforge.logging import configure_logging
 from queueforge.persistence.db import create_engine_from_settings, create_session_factory
@@ -53,4 +53,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     install_error_handlers(app)
     app.include_router(health.router)
     app.include_router(jobs.router)
+    app.include_router(dead_letters.router)
     return app

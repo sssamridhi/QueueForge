@@ -33,6 +33,7 @@ dev = [
 [project.scripts]
 queueforge-migrate = "queueforge.persistence.migrate:main"
 queueforge-worker = "queueforge.worker.main:main"
+queueforge-scheduler = "queueforge.scheduler.main:main"
 
 [tool.setuptools.packages.find]
 include = ["queueforge*"]

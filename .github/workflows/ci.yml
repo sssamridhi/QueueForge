@@ -109,8 +109,10 @@ jobs:
           EOF
       - name: Burst of 300 jobs across two workers, each run exactly once
         run: python3 scripts/burst.py --jobs 300 --concurrency 16 --timeout 120
+      - name: Retries with backoff, then the dead-letter queue (two schedulers)
+        run: python3 scripts/retry_demo.py --timeout 90
       - name: Logs and teardown
         if: always()
         run: |
-          docker compose logs migrate api worker
+          docker compose logs migrate api worker scheduler
           docker compose down -v

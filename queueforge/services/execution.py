@@ -20,6 +20,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from queueforge.domain.job import Job, JobStatus
+from queueforge.domain.retry import RetryDecision
 from queueforge.persistence import repositories
 
 
@@ -51,8 +52,11 @@ class JobStore(Protocol):
         """False when the write was fenced off: the lease was lost (R13)."""
         ...
 
-    def fail(self, job: Job, *, worker_id: str, error: dict[str, Any]) -> bool:
-        """False when the write was fenced off: the lease was lost (R13)."""
+    def fail(
+        self, job: Job, *, worker_id: str, error: dict[str, Any], decision: RetryDecision
+    ) -> bool:
+        """Apply ``decision`` (FAILED, RETRYING or DEAD_LETTERED). False when the
+        write was fenced off: the lease was lost (R13)."""
         ...
 
 
@@ -102,9 +106,16 @@ class SqlJobStore:
             )
             return done is not None
 
-    def fail(self, job: Job, *, worker_id: str, error: dict[str, Any]) -> bool:
+    def fail(
+        self, job: Job, *, worker_id: str, error: dict[str, Any], decision: RetryDecision
+    ) -> bool:
         with self._transaction() as session:
             done = repositories.fail_job(
-                session, job.id, attempt=job.attempts, worker_id=worker_id, error=error
+                session,
+                job.id,
+                attempt=job.attempts,
+                worker_id=worker_id,
+                error=error,
+                decision=decision,
             )
             return done is not None

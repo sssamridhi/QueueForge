@@ -7,144 +7,33 @@ it exercises.
 from __future__ import annotations
 
 import threading
-import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
 
-import pytest
 import redis
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from structlog.testing import capture_logs
+from tests.support.flow import (
+    LEASE_SECONDS,
+    load,
+    names,
+    pending,
+    run_until_stopped,
+    submit,
+    wait_for,
+    worker_row,
+)
 
 from queueforge import events
-from queueforge.domain.job import Job, JobAttempt, JobStatus, NewJob
-from queueforge.domain.retry import BackoffPolicy
+from queueforge.domain.job import Job, JobStatus, NewJob
+from queueforge.domain.retry import RetryDecision
 from queueforge.persistence import repositories
-from queueforge.persistence.db import create_session_factory
-from queueforge.queue.protocol import GROUP, Message, stream_key
+from queueforge.queue.protocol import Message, stream_key
 from queueforge.queue.redis_streams import RedisStreamsQueue
 from queueforge.services.execution import SqlJobStore
-from queueforge.services.jobs import SubmitJobCommand, submit_job
-from queueforge.worker.context import JobContext
-from queueforge.worker.loop import Worker, WorkerConfig
-from queueforge.worker.registry import HandlerRegistry
-
-FAST = BackoffPolicy(base_seconds=0.01, cap_seconds=0.05)
-LEASE_SECONDS = 30
-
-
-@pytest.fixture
-def factory(clean_db: Engine) -> sessionmaker[Session]:
-    return create_session_factory(clean_db)
-
-
-@pytest.fixture
-def rq(clean_redis: redis.Redis) -> RedisStreamsQueue:
-    return RedisStreamsQueue(clean_redis)
-
-
-@pytest.fixture
-def store(factory: sessionmaker[Session]) -> SqlJobStore:
-    return SqlJobStore(factory, lease_seconds=LEASE_SECONDS)
-
-
-@pytest.fixture
-def runs() -> Counter[uuid.UUID]:
-    """How many times a handler ran for each job: the thing R2 must keep at one."""
-    return Counter()
-
-
-@pytest.fixture
-def registry(runs: Counter[uuid.UUID]) -> HandlerRegistry:
-    registry = HandlerRegistry()
-    lock = threading.Lock()
-
-    def count(ctx: JobContext) -> None:
-        with lock:
-            runs[ctx.job_id] += 1
-
-    @registry.handler("echo")
-    def echo(payload: dict[str, Any], ctx: JobContext) -> Any:
-        count(ctx)
-        return payload
-
-    @registry.handler("slow_echo")
-    def slow_echo(payload: dict[str, Any], ctx: JobContext) -> Any:
-        count(ctx)
-        time.sleep(0.02)
-        return payload
-
-    @registry.handler("boom")
-    def boom(payload: dict[str, Any], ctx: JobContext) -> Any:
-        count(ctx)
-        raise RuntimeError("downstream timed out")
-
-    return registry
-
-
-@pytest.fixture
-def make_worker(
-    rq: RedisStreamsQueue, store: SqlJobStore, registry: HandlerRegistry
-) -> Iterator[Callable[..., Worker]]:
-    started: list[Worker] = []
-
-    def make(name: str = "w1", *, start: bool = True) -> Worker:
-        worker = Worker(
-            WorkerConfig(
-                worker_id=f"{name}-{uuid.uuid4().hex[:6]}",
-                queues=["default"],
-                block_ms=50,
-                lease_seconds=LEASE_SECONDS,
-            ),
-            queue=rq,
-            store=store,
-            registry=registry,
-            backoff=FAST,
-        )
-        if start:
-            assert worker.start()
-        started.append(worker)
-        return worker
-
-    yield make
-    for worker in started:
-        worker.stop.set()
-
-
-def submit(
-    factory: sessionmaker[Session], queue: Any, job_type: str = "echo", **payload: Any
-) -> Job:
-    command = SubmitJobCommand(job_type=job_type, payload=payload, queue="default")
-    with factory() as session:
-        return submit_job(session, queue, command, default_max_attempts=5).job
-
-
-def load(factory: sessionmaker[Session], job_id: uuid.UUID) -> tuple[Job, list[JobAttempt]]:
-    with factory() as session, session.begin():
-        job = repositories.get_job(session, job_id)
-        assert job is not None
-        return job, repositories.list_attempts(session, job_id)
-
-
-def worker_row(factory: sessionmaker[Session], worker_id: str) -> dict[str, Any]:
-    with factory() as session:
-        row = session.execute(
-            text("SELECT * FROM workers WHERE id = :id"), {"id": worker_id}
-        ).mappings()
-        return dict(row.one())
-
-
-def pending(client: redis.Redis) -> int:
-    return int(client.xpending(stream_key("default"), GROUP)["pending"])
-
-
-def names(logs: list[dict[str, Any]]) -> list[str]:
-    return [entry["event"] for entry in logs]
-
+from queueforge.worker.loop import Worker
 
 # --- the happy path and plain failures ---------------------------------------------
 
@@ -195,21 +84,22 @@ def test_the_claim_sets_a_lease_measured_by_the_database_clock(
     assert lease_ok
 
 
-def test_a_handler_exception_fails_the_job_with_its_error(
+def test_a_non_retryable_error_fails_the_job_with_its_error(
     factory: sessionmaker[Session],
     rq: RedisStreamsQueue,
     clean_redis: redis.Redis,
     make_worker: Callable[[str], Worker],
 ) -> None:
     worker = make_worker("w1")
-    created = submit(factory, rq, job_type="boom")
+    created = submit(factory, rq, job_type="bad_input")
 
     worker.run_once()
 
     job, (attempt,) = load(factory, created.id)
     assert job.status is JobStatus.FAILED
+    assert job.finished_at is not None
     assert job.last_error is not None
-    assert job.last_error["type"] == "RuntimeError"
+    assert job.last_error["type"] == "NonRetryableError"
     assert job.last_error["attempt"] == 1
     assert job.result is None
     assert attempt.outcome.value == "failed"
@@ -298,11 +188,11 @@ def test_concurrent_workers_run_each_job_exactly_once(
     for job in jobs:
         rq.publish("default", job.id, 1)
 
-    threads = [threading.Thread(target=_run_until_stopped, args=(w,)) for w in workers]
+    threads = [threading.Thread(target=run_until_stopped, args=(w,)) for w in workers]
     for thread in threads:
         thread.start()
     try:
-        _wait_for(lambda: _all_finished(factory, jobs) and pending(clean_redis) == 0, 30)
+        wait_for(lambda: _all_finished(factory, jobs) and pending(clean_redis) == 0, 30)
     finally:
         for worker in workers:
             worker.stop.set()
@@ -320,11 +210,6 @@ def test_concurrent_workers_run_each_job_exactly_once(
     assert clean_redis.xlen(stream_key("default")) == 80
 
 
-def _run_until_stopped(worker: Worker) -> None:
-    while not worker.stop.is_set():
-        worker.run_once()
-
-
 def _all_finished(factory: sessionmaker[Session], jobs: Sequence[Job]) -> bool:
     with factory() as session:
         done = session.execute(
@@ -332,14 +217,6 @@ def _all_finished(factory: sessionmaker[Session], jobs: Sequence[Job]) -> bool:
             {"ids": [job.id for job in jobs]},
         ).scalar_one()
     return bool(done == len(jobs))
-
-
-def _wait_for(condition: Callable[[], bool], timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() > deadline:
-            raise AssertionError(f"condition not met within {timeout}s")
-        time.sleep(0.05)
 
 
 # --- R3: stale delivery ------------------------------------------------------------------
@@ -397,10 +274,17 @@ def test_an_outcome_from_a_worker_that_lost_its_lease_is_discarded(
         )
 
     assert store.complete(claim.job, worker_id="slow", result={"late": True}) is False
-    assert store.fail(claim.job, worker_id="slow", error={"type": "X"}) is False
+    for decision in (
+        RetryDecision(status=JobStatus.FAILED),
+        RetryDecision(status=JobStatus.RETRYING, delay_seconds=1.0),
+        RetryDecision(status=JobStatus.DEAD_LETTERED, dead_letter_reason="max_attempts_exceeded"),
+    ):
+        assert store.fail(claim.job, worker_id="slow", error={"t": 1}, decision=decision) is False
 
     job, _ = load(factory, created.id)
     assert (job.status, job.locked_by, job.result) == (JobStatus.RUNNING, "fast", None)
+    with factory() as session:
+        assert session.execute(text("SELECT count(*) FROM dead_letters")).scalar_one() == 0
 
 
 # --- R1 and crash-matrix row 2: the worker is faster than the API ------------------------
@@ -493,7 +377,7 @@ def test_run_registers_then_deregisters_on_stop(
     thread = threading.Thread(target=worker.run)
     thread.start()
     try:
-        _wait_for(lambda: load(factory, created.id)[0].status is JobStatus.SUCCEEDED, 10)
+        wait_for(lambda: load(factory, created.id)[0].status is JobStatus.SUCCEEDED, 10)
     finally:
         worker.stop.set()
         thread.join(timeout=10)

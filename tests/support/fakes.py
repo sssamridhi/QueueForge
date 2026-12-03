@@ -1,14 +1,18 @@
-"""In-memory stand-ins for the worker's collaborators, used by unit tests."""
+"""In-memory stand-ins for the worker's and scheduler's collaborators, for unit tests."""
 
 from __future__ import annotations
 
 import threading
 import uuid
-from dataclasses import replace
-from datetime import datetime, timezone
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from queueforge.domain.job import Job, JobStatus
+from queueforge.domain.retry import RetryDecision
+from queueforge.domain.scheduling import DueJob, Sweep
 from queueforge.domain.state_machine import CLAIMABLE_STATUSES
 from queueforge.queue.memory import InMemoryQueue
 from queueforge.queue.protocol import Message, QueueUnavailableError
@@ -54,6 +58,7 @@ class FakeStore:
         self.record_outages = 0
         self.register_outages = 0
         self.lose_lease = False
+        self.dead_letters: list[tuple[uuid.UUID, str | None]] = []
         self._lock = threading.Lock()
 
     def add(self, **overrides: Any) -> Job:
@@ -110,9 +115,21 @@ class FakeStore:
         self.journal.append("complete")
         return self._finish(job, worker_id, status=JobStatus.SUCCEEDED, result=result)
 
-    def fail(self, job: Job, *, worker_id: str, error: dict[str, Any]) -> bool:
+    def fail(
+        self, job: Job, *, worker_id: str, error: dict[str, Any], decision: RetryDecision
+    ) -> bool:
         self.journal.append("fail")
-        return self._finish(job, worker_id, status=JobStatus.FAILED, last_error=error)
+        now = datetime.now(timezone.utc)
+        changes: dict[str, Any] = {"status": decision.status, "last_error": error}
+        if decision.status is JobStatus.RETRYING:
+            assert decision.delay_seconds is not None
+            changes["scheduled_at"] = now + timedelta(seconds=decision.delay_seconds)
+        else:
+            changes["finished_at"] = now
+        done = self._finish(job, worker_id, **changes)
+        if done and decision.status is JobStatus.DEAD_LETTERED:
+            self.dead_letters.append((job.id, decision.dead_letter_reason))
+        return done
 
 
 class JournalQueue(InMemoryQueue):
@@ -129,3 +146,55 @@ class JournalQueue(InMemoryQueue):
             raise QueueUnavailableError("redis down")
         self.journal.append("ack")
         super().ack(message)
+
+
+@dataclass
+class FakeSweepStore:
+    """Implements ``SweepStore``: a batch takes the oldest due jobs; leaving the
+    ``with`` block normally commits the requeue, an exception rolls it back."""
+
+    due: dict[Sweep, list[DueJob]] = field(default_factory=dict)
+    requeued: dict[Sweep, list[uuid.UUID]] = field(default_factory=dict)
+    outage: bool = False
+    batches: int = 0
+
+    def add_due(self, sweep: Sweep, count: int, *, attempts: int = 0) -> list[DueJob]:
+        jobs = [DueJob(id=uuid.uuid4(), queue="default", attempts=attempts) for _ in range(count)]
+        self.due.setdefault(sweep, []).extend(jobs)
+        return jobs
+
+    @contextmanager
+    def batch(self, sweep: Sweep, *, limit: int) -> Iterator[_FakeBatch]:
+        if self.outage:
+            raise StoreUnavailableError("database down")
+        self.batches += 1
+        batch = _FakeBatch(list(self.due.get(sweep, [])[:limit]))
+        yield batch  # an exception here propagates: nothing below runs (rollback)
+        done = set(batch.requeued)
+        self.due[sweep] = [job for job in self.due.get(sweep, []) if job.id not in done]
+        self.requeued.setdefault(sweep, []).extend(batch.requeued)
+
+
+@dataclass
+class _FakeBatch:
+    jobs: Sequence[DueJob]
+    requeued: list[uuid.UUID] = field(default_factory=list)
+
+    def requeue(self, job_ids: Sequence[uuid.UUID]) -> int:
+        self.requeued.extend(job_ids)
+        return len(job_ids)
+
+
+class FailingQueue(InMemoryQueue):
+    """Publishes ``succeed`` messages, then raises ``error`` on every publish."""
+
+    def __init__(self, succeed: int, error: Exception) -> None:
+        super().__init__()
+        self.succeed = succeed
+        self.error = error
+
+    def publish(self, queue: str, job_id: uuid.UUID, attempt: int) -> str:
+        if self.succeed <= 0:
+            raise self.error
+        self.succeed -= 1
+        return super().publish(queue, job_id, attempt)

@@ -12,20 +12,23 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Uuid, func, literal, select, tuple_, update
+from sqlalchemy import BigInteger, Interval, Uuid, func, literal, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from queueforge.domain.job import (
     AttemptOutcome,
+    DeadLetter,
     Job,
     JobAttempt,
     JobStatus,
     NewJob,
     WorkerStatus,
 )
+from queueforge.domain.retry import RetryDecision
+from queueforge.domain.scheduling import DueJob, Sweep
 from queueforge.domain.state_machine import CLAIMABLE_STATUSES, transition
-from queueforge.persistence.models import JobAttemptRow, JobRow, WorkerRow
+from queueforge.persistence.models import DeadLetterRow, JobAttemptRow, JobRow, WorkerRow
 
 # Re-reading after an idempotency conflict only fails if the conflicting row was
 # deleted in between, which needs a purge racing a submit. Bounded retry.
@@ -245,7 +248,7 @@ def claim_job(
     worker_id: str,
     lease: timedelta,
 ) -> Job | None:
-    """Compare-and-set ``PENDING|QUEUED -> RUNNING`` fenced by the attempt number.
+    """Compare-and-set ``PENDING|QUEUED|RETRYING -> RUNNING`` fenced by the attempt number.
 
     Returns the claimed job, or None if the message is a duplicate (R2) or
     stale (R3). Also inserts the ``job_attempts`` row in the same transaction;
@@ -361,19 +364,47 @@ def fail_job(
     attempt: int,
     worker_id: str,
     error: dict[str, Any],
+    decision: RetryDecision,
 ) -> Job | None:
-    """Terminal failure. M3 replaces the fixed FAILED target with the retry decision."""
-    return _finish(
+    """Record a failed attempt and apply the retry decision (docs/04 section 4.4).
+
+    One fenced transaction: the attempt row, the job's new status and, when the
+    job is dead-lettered, its ``dead_letters`` row. If the fence matches nothing
+    the lease was lost and none of it is written.
+    """
+    job_values: dict[str, object] = {"last_error": error}
+    if decision.status is JobStatus.RETRYING:
+        if decision.delay_seconds is None:
+            raise ValueError("a RETRYING decision needs a delay")
+        # The worker drew the jitter; Postgres sets the deadline (R9).
+        delay = literal(timedelta(seconds=decision.delay_seconds), Interval)
+        job_values["scheduled_at"] = func.now() + delay
+    else:
+        job_values["finished_at"] = func.now()
+
+    job = _finish(
         session,
         job_id=job_id,
         attempt=attempt,
         worker_id=worker_id,
-        target=JobStatus.FAILED,
+        target=decision.status,
         outcome=AttemptOutcome.FAILED,
-        job_values={"last_error": error, "finished_at": func.now()},
+        job_values=job_values,
         attempt_error=error,
         counter="failed_count",
     )
+    if job is not None and decision.status is JobStatus.DEAD_LETTERED:
+        session.execute(
+            pg_insert(DeadLetterRow).values(
+                job_id=job.id,
+                queue=job.queue,
+                job_type=job.job_type,
+                reason=decision.dead_letter_reason or "unknown",
+                attempts=job.attempts,
+                final_error=error,
+            )
+        )
+    return job
 
 
 # --- Workers ----------------------------------------------------------------------
@@ -408,3 +439,137 @@ def mark_worker_stopped(session: Session, worker_id: str) -> None:
         .where(WorkerRow.id == worker_id)
         .values(status=WorkerStatus.DEAD, stopped_at=func.now(), current_job_id=None)
     )
+
+
+# --- Scheduler sweeps (docs/06 M3) -----------------------------------------------
+
+
+def lock_due_jobs(
+    session: Session,
+    sweep: Sweep,
+    *,
+    limit: int,
+    pending_grace: timedelta,
+    queued_timeout: timedelta,
+) -> list[DueJob]:
+    """Lock up to ``limit`` jobs the sweep should publish, oldest first.
+
+    ``FOR UPDATE SKIP LOCKED`` gives concurrent scheduler replicas disjoint
+    batches (R4). The locks are held until the caller's transaction ends, so the
+    caller publishes and marks ``QUEUED`` inside the same transaction. Every
+    comparison is against the database clock (R9).
+    """
+    status = sweep.swept_status
+    age_column: InstrumentedAttribute[datetime] | InstrumentedAttribute[datetime | None]
+    if sweep is Sweep.PENDING:
+        age_column = JobRow.updated_at
+        due = JobRow.updated_at < func.now() - literal(pending_grace, Interval)
+    elif sweep is Sweep.RETRY:
+        age_column = JobRow.scheduled_at
+        due = JobRow.scheduled_at <= func.now()
+    else:
+        age_column = JobRow.updated_at
+        due = JobRow.updated_at < func.now() - literal(queued_timeout, Interval)
+
+    rows = session.execute(
+        select(JobRow.id, JobRow.queue, JobRow.attempts)
+        .where(JobRow.status == status, due)
+        .order_by(age_column)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    ).all()
+    return [DueJob(id=row.id, queue=row.queue, attempts=row.attempts) for row in rows]
+
+
+def requeue(session: Session, job_ids: Sequence[uuid.UUID], *, from_status: JobStatus) -> int:
+    """``from_status -> QUEUED`` for jobs a sweep just published. Returns rows updated.
+
+    The caller holds these rows' locks, so the guard cannot fail today; it is
+    kept because every status write names the status it expects. For
+    ``QUEUED -> QUEUED`` the update only refreshes ``updated_at`` (via the
+    trigger), which restarts the queued-timeout clock (R10).
+    """
+    transition(from_status, JobStatus.QUEUED)
+    if not job_ids:
+        return 0
+    result = session.execute(
+        update(JobRow)
+        .where(JobRow.id.in_(list(job_ids)), JobRow.status == from_status)
+        .values(status=JobStatus.QUEUED),
+        execution_options={"synchronize_session": False},
+    )
+    return int(result.rowcount)  # type: ignore[attr-defined]
+
+
+# --- Dead letters -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeadLetterFilter:
+    job_type: str | None = None
+    queue: str | None = None
+
+
+@dataclass(frozen=True)
+class DeadLetterPosition:
+    """The (dead_lettered_at, id) of the last entry on the previous page."""
+
+    dead_lettered_at: datetime
+    id: int
+
+
+@dataclass(frozen=True)
+class DeadLetterPage:
+    items: list[DeadLetter]
+    next_position: DeadLetterPosition | None
+
+
+def to_dead_letter(row: DeadLetterRow) -> DeadLetter:
+    return DeadLetter(
+        id=row.id,
+        job_id=row.job_id,
+        queue=row.queue,
+        job_type=row.job_type,
+        reason=row.reason,
+        attempts=row.attempts,
+        final_error=row.final_error,
+        dead_lettered_at=row.dead_lettered_at,
+        replayed_at=row.replayed_at,
+    )
+
+
+def list_dead_letters(
+    session: Session,
+    dl_filter: DeadLetterFilter,
+    *,
+    limit: int,
+    after: DeadLetterPosition | None = None,
+) -> DeadLetterPage:
+    """Active entries (not replayed), newest first, keyset-paginated."""
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    statement = select(DeadLetterRow).where(DeadLetterRow.replayed_at.is_(None))
+    if dl_filter.job_type is not None:
+        statement = statement.where(DeadLetterRow.job_type == dl_filter.job_type)
+    if dl_filter.queue is not None:
+        statement = statement.where(DeadLetterRow.queue == dl_filter.queue)
+    if after is not None:
+        statement = statement.where(
+            tuple_(DeadLetterRow.dead_lettered_at, DeadLetterRow.id)
+            < tuple_(
+                literal(after.dead_lettered_at, DeadLetterRow.dead_lettered_at.type),
+                literal(after.id, BigInteger),
+            )
+        )
+    statement = statement.order_by(
+        DeadLetterRow.dead_lettered_at.desc(), DeadLetterRow.id.desc()
+    ).limit(limit + 1)
+
+    rows = list(session.scalars(statement))
+    items = [to_dead_letter(row) for row in rows[:limit]]
+    next_position = (
+        DeadLetterPosition(dead_lettered_at=items[-1].dead_lettered_at, id=items[-1].id)
+        if len(rows) > limit and items
+        else None
+    )
+    return DeadLetterPage(items=items, next_position=next_position)

@@ -205,3 +205,188 @@ Throughput from that run is not a measurement: an unrelated container was
 using about 530% CPU on the 4-CPU Docker VM, and the API sat at 0.3% CPU
 waiting for its turn. Load numbers are M5's
 job (k6), on an otherwise idle machine.
+
+## M3: Failures, retries, dead-letter queue, scheduler
+
+### Race analysis (before implementation)
+
+M3 adds three writers. The worker's failure path now decides between `FAILED`,
+`RETRYING` and `DEAD_LETTERED`. A new scheduler process runs three sweeps per
+tick, and several replicas of it may run at once. `GET /dead-letters` is
+read-only and introduces no races.
+
+Every sweep has the same shape, one transaction per batch:
+
+```
+BEGIN
+SELECT id, queue, attempts FROM jobs
+ WHERE <due predicate> ORDER BY <age column> LIMIT :batch
+   FOR UPDATE SKIP LOCKED
+XADD attempt = attempts + 1 for each row     -- stop at the first Redis failure
+UPDATE jobs SET status = 'QUEUED'
+ WHERE id = ANY(:published) AND status = :swept_status
+COMMIT
+```
+
+| Sweep | Due predicate (all in SQL, against `now()`) |
+|---|---|
+| pending | `status = 'PENDING' AND updated_at < now() - :pending_grace` |
+| retry | `status = 'RETRYING' AND scheduled_at <= now()` |
+| queued-timeout | `status = 'QUEUED' AND updated_at < now() - :queued_timeout` |
+
+**R14 (new): a worker reads a retry message before the sweep commits `QUEUED`.**
+The retry sweep publishes attempt n+1 while the row is still `RETRYING` and
+commits `QUEUED` only after the whole batch is published. A worker can read the
+first message within a millisecond, while 99 more publishes are still to come.
+The claim `UPDATE ... WHERE status IN ('PENDING','QUEUED') AND attempts = n`
+evaluates its predicate against the row version in its snapshot, which is
+`RETRYING`, so the row does not match. The claim does not even wait for the
+sweep's row lock, because Postgres only waits on, and re-checks, rows whose
+snapshot version already matched. The worker logs a stale delivery and acks.
+The sweep then commits `QUEUED` and no message is left: the job sits until the
+queued-timeout sweep, 10 minutes by default. Nothing is lost, but a retry is
+delayed by up to the full timeout, and in a busy batch this is the likely case,
+not the rare one.
+
+The fix mirrors `PENDING`, which is already claimable for the same reason
+(crash matrix row 2): a publisher always publishes before committing `QUEUED`,
+so the claim must accept the status the row had before that commit.
+`RETRYING` becomes claimable, still fenced by `attempts = :msg_attempt - 1`.
+It cannot start a retry early: a message for attempt n+1 is only ever
+published by the retry sweep, after it found `scheduled_at <= now()`. With the
+fix, the claim matches the snapshot version, waits on the sweep's row lock,
+and re-checks the committed row (`QUEUED`, attempts still n): the claim
+succeeds. Test: a sweep whose publish hands the message to a worker thread and
+returns only once that worker's claim is waiting on the lock
+(`pg_stat_activity.wait_event_type = 'Lock'`). Before the fix the worker
+finishes immediately with a stale delivery; after it, the job runs.
+
+The state machine gains `RETRYING -> RUNNING`. docs/02, 03 and 04 are updated.
+`DEAD_LETTERED` replay (a later milestone) publishes before committing
+`QUEUED` too and will need the same treatment.
+
+**R4: two scheduler replicas sweep at once.** `SKIP LOCKED` hands each replica a
+disjoint batch. If replica A commits rows that replica B's scan had already
+seen, B's lock attempt re-checks the predicate against the committed version,
+`QUEUED`, which no longer matches. Each due job is therefore published exactly
+once per sweep. A duplicate could only come from a crash between `XADD` and
+`COMMIT`, and the claim fence rejects it. Test: two schedulers in threads
+against 500 due jobs; the stream holds exactly 500 messages and every job is
+`QUEUED`.
+
+**R10: queued-timeout false positives.** A queue backlogged for longer than
+`queued_timeout` gets every waiting job re-published once. The first copy read
+claims the job, and the other is rejected as a duplicate or stale delivery.
+The sweep's `QUEUED -> QUEUED` update fires the `updated_at` trigger, so a job
+is re-published at most once per timeout, not once per tick. Tests: a job
+queued recently is left alone; with the timeout at a few seconds, jobs
+stranded by a `FLUSHDB` are all re-published and finished.
+
+**Crash matrix row 1: the API died after the insert (or Redis was down).** The
+pending sweep publishes jobs older than `pending_grace`. A slow API still
+publishing at that moment produces a second message, which the fence rejects.
+The API's own `mark_queued` then waits on the sweep's row lock, finds `QUEUED`,
+updates nothing, and re-reads the job (the R1 path). Test: a `PENDING` job
+with no message is left alone inside the grace period and published after it.
+
+**Crash matrix row 2, revisited.** A `PENDING` job whose message is already out
+gets a second message from the pending sweep. Test: the handler runs once.
+
+**Crash matrix row 7: the scheduler dies mid-tick.** Each batch is its own
+transaction, so a crash rolls back only the current batch. Its rows return to
+their swept status, still due. Messages already published for them are
+claimable, because `PENDING`, `RETRYING` and `QUEUED` all are. The next tick
+on any replica re-publishes what is still due, and the fence rejects the
+leftovers. A Redis failure mid-batch is not a crash: the sweep commits
+`QUEUED` for the rows it did publish and stops for this tick. Tests for both:
+a queue that raises `QueueUnavailableError` after k publishes (k rows
+`QUEUED`, the rest still due), and one that raises `RuntimeError` (all rows
+still due; a second sweep finishes the job; every handler runs once).
+
+**Crash matrix row 8: the scheduler dies after `XADD`, before `QUEUED`.** Before
+R14's fix the worker rejected the message and the next tick re-published it.
+Now the worker claims straight from `RETRYING`, so no delivery is wasted.
+Test: a `RETRYING` job whose attempt n+1 was published without the status
+change runs, and a later retry sweep finds nothing due.
+
+**The failure decision is one fenced transaction.** The worker closes the
+attempt row, moves the job to `FAILED`, `RETRYING` (`scheduled_at = now() +
+delay`) or `DEAD_LETTERED`, and inserts the `dead_letters` row together, all
+fenced on `status = 'RUNNING' AND locked_by = me AND attempts = n`. If the
+fence matches nothing (the lease was lost, M4), nothing is written: no stray
+DLQ row and no backoff applied to someone else's attempt. The jitter is drawn
+by the worker, but `scheduled_at` is computed by Postgres (R9). Invariant 7
+(a `DEAD_LETTERED` job has exactly one active `dead_letters` row) is tested.
+
+**Sweeps hold row locks across Redis calls.** A worker claiming a row in a
+batch being swept waits until the batch commits. That wait is bounded by
+batch size times publish latency, plus one socket timeout if Redis hangs,
+because the first failed publish ends the batch. Releasing the locks before
+publishing would give up R4's exactly-once publish. Batches are 100 rows.
+
+**Failure classification.** `NonRetryableError` (which covers
+`UnknownJobTypeError` and oversized or non-JSON results) means `FAILED`. Any
+other `Exception` is retryable. `KeyboardInterrupt` and `SystemExit` are not
+caught: they propagate to shutdown, and M4's lease sweep turns the attempt
+into a lost one.
+
+### Findings during implementation
+
+**R14 is real, and the test proves it.** With the claim reverted to
+`PENDING|QUEUED`, `test_a_worker_that_reads_a_retry_before_the_sweep_commits_still_runs_it`
+fails exactly as predicted: the worker logs `job.stale_delivery`, acks, and the
+job is left `QUEUED` with no message. The crash-row-8 test fails too, leaving
+the job in `RETRYING`. With the fix, both pass.
+
+**A database error during a request was a 500.** Found by a concurrent POST
+benchmark inside the API container: one request's new pool connection hit the
+5-second `connect_timeout`. docs/04 row 11 promises a 503. `OperationalError`,
+`InterfaceError` and the pool's checkout timeout now map to `503` with
+`Retry-After: 1` and code `database_unavailable`. The driver's message is
+logged as `api.database_unavailable` and never returned: it can name hosts, and
+SQLAlchemy appends the statement and its parameters. The 503 is safe to retry:
+`POST /jobs` either did not insert, or did, and then the same
+`Idempotency-Key` replays it.
+
+**Why a connect could take 5 seconds.** From inside the API container a
+Postgres connect takes about 100 ms, of which 85 ms is `getaddrinfo("postgres")`
+through Docker's embedded DNS, and 32 concurrent connects finish in under
+0.7 s. A 5-second stall matches glibc's resolver retry after a dropped UDP
+query, which parallel lookups on Linux/Docker are known to suffer. Every
+connection opened beyond `DB_POOL_SIZE` (default 5; SQLAlchemy discards
+overflow connections on return) pays DNS again. Left for M5 to measure:
+whether a larger warm pool for the API removes the stall in practice.
+
+**API throughput is CPU-bound, not lock-bound (input for M5).** On this Docker
+Desktop VM the API serves a POST in about 30 ms serially, but only 14 to 21
+POST/s at 16 to 32 concurrent clients. During that run the API process sat at
+one full core (GIL), Postgres at about 50%, and `pg_stat_activity` showed only
+client waits. A 20-connection pool changed nothing. Each POST is two
+transactions and an `XADD`, so roughly 50 ms of CPU per request is far more
+than the work warrants. M5 profiles it before tuning anything.
+
+**`insert_jobs` test helper.** Sweep tests need rows in states that only a
+crash or a later code path produces (`RETRYING` with a past `scheduled_at`,
+`PENDING` older than the grace period). The helper inserts them directly. The
+`updated_at` trigger fires only on `UPDATE`, so backdating at insert time is
+honest.
+
+### Verification
+
+| Race or row | Test |
+|---|---|
+| R4 | `test_two_schedulers_publish_each_due_job_exactly_once`: 500 due jobs, two replicas in batches of 20. 500 stream entries, 500 distinct ids, all `QUEUED`, and both replicas did work. |
+| R14 | `test_a_worker_that_reads_a_retry_before_the_sweep_commits_still_runs_it` (see above) |
+| R10 | `test_only_jobs_queued_longer_than_the_timeout_are_republished_once`: only stale jobs, and a second sweep finds nothing. |
+| Row 1 | `test_a_pending_job_without_a_message_is_published_after_the_grace_period` |
+| Row 2 | `test_a_pending_job_whose_message_is_already_out_runs_once` |
+| Row 7 | `test_a_scheduler_crash_mid_batch_rolls_back_and_the_next_tick_finishes`; Redis variant `test_a_redis_outage_mid_batch_keeps_the_published_part` |
+| Row 8 | `test_a_retry_published_without_its_status_change_is_claimed` |
+| Row 10 | `test_jobs_stranded_by_a_redis_flush_are_recovered` (timeout 1 s) |
+| Rows 14, 15 | `test_a_non_retryable_error_is_never_retried_or_dead_lettered`; `test_a_job_that_keeps_failing_is_dead_lettered_after_max_attempts` (5 attempt rows, one `dead_letters` row, invariant 7) |
+| Backoff | `test_a_flaky_job_is_retried_with_backoff_until_it_succeeds`: the gaps between attempts, from the database's own timestamps, respect the jitter floor. |
+| Lost lease | `test_an_outcome_from_a_worker_that_lost_its_lease_is_discarded` now tries all three failure decisions; none writes, and no `dead_letters` row appears. |
+| Done-when | `test_two_schedulers_and_two_workers_carry_flaky_jobs_to_success` in-process. On Compose with two schedulers and two workers, `scripts/retry_demo.py` shows `flaky` succeeding on attempt 3 after gaps of 2.27 s and 2.55 s (policy: 1 to 2 s, then 2 to 4 s, plus up to one 1 s tick), and a retryable `fail` job with `max_attempts=2` dead-lettered and listed by `GET /dead-letters`. CI runs the same script. |
+
+The 1000-job burst still runs every job exactly once with the schedulers
+running (507/493 across the two workers).

@@ -16,17 +16,24 @@ Retry rules, from docs/06 M2:
 - Recording the outcome fails: retry for up to one lease interval, then give up
   without acking (crash matrix row 11).
 - Acking fails: retry briefly, then leave it; a redelivery is fenced off.
+
+Failure handling (docs/04 sections 4.1 and 4.4): ``NonRetryableError`` (which
+includes unknown job types and unusable results) ends the job as ``FAILED``; any
+other ``Exception`` is retryable and the job becomes ``RETRYING`` with backoff,
+or ``DEAD_LETTERED`` once ``max_attempts`` is used up. ``KeyboardInterrupt`` and
+``SystemExit`` are not caught: they propagate to shutdown, and the lease path
+(M4) recovers the attempt.
 """
 
 from __future__ import annotations
 
 import os
-import secrets
+import random
 import socket
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
@@ -35,7 +42,13 @@ from queueforge import events
 from queueforge.domain.errors import NonRetryableError, describe_exception
 from queueforge.domain.idempotency import canonical_json
 from queueforge.domain.job import MAX_RESULT_BYTES, Job, JobStatus
-from queueforge.domain.retry import BackoffPolicy
+from queueforge.domain.retry import (
+    BackoffPolicy,
+    FailureKind,
+    RetryDecision,
+    decide_after_failure,
+)
+from queueforge.identity import make_process_id
 from queueforge.queue.protocol import Message, Queue, QueueUnavailableError
 from queueforge.services.execution import ClaimResult, JobStore, StoreUnavailableError
 from queueforge.worker.context import JobContext
@@ -48,10 +61,8 @@ ACK_TRIES = 3
 
 
 def make_worker_id(hostname: str | None = None, pid: int | None = None) -> str:
-    """``{hostname}-{pid}-{8 hex}``. The random suffix keeps a restarted process with
-    the same PID from colliding with its previous incarnation (R12)."""
-    host = (hostname or socket.gethostname())[:100]
-    return f"{host}-{pid if pid is not None else os.getpid()}-{secrets.token_hex(4)}"
+    """``{hostname}-{pid}-{8 hex}``; see ``queueforge.identity``."""
+    return make_process_id(hostname, pid)
 
 
 @dataclass(frozen=True)
@@ -60,6 +71,8 @@ class WorkerConfig:
     queues: list[str]
     block_ms: int = 2000
     lease_seconds: int = 60
+    # Backoff between attempts of a failing job (docs/04 section 4.3).
+    retry_policy: BackoffPolicy = field(default_factory=BackoffPolicy)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,7 @@ class _Success:
 class _Failure:
     exc: Exception
     error: dict[str, Any]
+    decision: RetryDecision
 
 
 class Worker:
@@ -85,6 +99,7 @@ class Worker:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         backoff: BackoffPolicy = RECONNECT_BACKOFF,
+        rng: random.Random | None = None,
     ) -> None:
         if not config.queues:
             raise ValueError("a worker needs at least one queue")
@@ -96,6 +111,7 @@ class Worker:
         self._sleep = sleep
         self._monotonic = monotonic
         self._backoff = backoff
+        self._rng = rng
         self._redis_failures = 0
         self.log = log.bind(worker_id=config.worker_id)
 
@@ -207,12 +223,7 @@ class Worker:
         elif isinstance(outcome, _Success):
             self.log.info(events.JOB_SUCCEEDED, duration_ms=duration_ms)
         else:
-            self.log.warning(
-                events.JOB_FAILED,
-                duration_ms=duration_ms,
-                error_type=outcome.error["type"],
-                error=outcome.error["message"],
-            )
+            self._log_failure(job, outcome, duration_ms)
         self._ack(message)
 
     # --- steps ---------------------------------------------------------------------
@@ -250,6 +261,24 @@ class Worker:
                 current_attempts=claim.current_attempts,
             )
 
+    def _log_failure(self, job: Job, outcome: _Failure, duration_ms: float) -> None:
+        details = {
+            "duration_ms": duration_ms,
+            "error_type": outcome.error["type"],
+            "error": outcome.error["message"],
+            "max_attempts": job.max_attempts,
+        }
+        decision = outcome.decision
+        if decision.status is JobStatus.RETRYING:
+            assert decision.delay_seconds is not None
+            self.log.warning(
+                events.JOB_RETRY_SCHEDULED, retry_in_s=round(decision.delay_seconds, 2), **details
+            )
+        elif decision.status is JobStatus.DEAD_LETTERED:
+            self.log.error(events.JOB_DEAD_LETTERED, reason=decision.dead_letter_reason, **details)
+        else:
+            self.log.warning(events.JOB_FAILED, **details)
+
     def _execute(self, job: Job) -> _Success | _Failure:
         ctx = JobContext(
             job_id=job.id,
@@ -266,7 +295,15 @@ class Worker:
             result = handler(job.payload, ctx)
             _check_result(result)
         except Exception as exc:
-            return _Failure(exc=exc, error=describe_exception(exc, job.attempts))
+            kind = (
+                FailureKind.NON_RETRYABLE
+                if isinstance(exc, NonRetryableError)
+                else FailureKind.RETRYABLE
+            )
+            decision = decide_after_failure(
+                kind, job.attempts, job.max_attempts, self.config.retry_policy, self._rng
+            )
+            return _Failure(exc=exc, error=describe_exception(exc, job.attempts), decision=decision)
         return _Success(result=result)
 
     def _record(self, job: Job, outcome: _Success | _Failure) -> bool | None:
@@ -279,7 +316,12 @@ class Worker:
                     return self.store.complete(
                         job, worker_id=self.config.worker_id, result=outcome.result
                     )
-                return self.store.fail(job, worker_id=self.config.worker_id, error=outcome.error)
+                return self.store.fail(
+                    job,
+                    worker_id=self.config.worker_id,
+                    error=outcome.error,
+                    decision=outcome.decision,
+                )
             except StoreUnavailableError as exc:
                 failures += 1
                 if self._monotonic() >= deadline:

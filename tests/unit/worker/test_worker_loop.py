@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import uuid
 from typing import Any
@@ -156,9 +157,10 @@ def test_a_message_for_a_pending_job_is_claimable(
 # --- failures ----------------------------------------------------------------------
 
 
-def test_handler_exception_is_recorded_with_details_then_acked(
+def test_an_ordinary_exception_schedules_a_retry_with_backoff(
     worker: Worker, store: FakeStore, queue: JournalQueue, journal: list[str]
 ) -> None:
+    """Unknown exceptions are retryable (docs/04 section 4.1)."""
     job_id = submit(store, queue, job_type="boom")
 
     with capture_logs() as logs:
@@ -166,14 +168,77 @@ def test_handler_exception_is_recorded_with_details_then_acked(
 
     assert journal == ["claim", "fail", "ack"]
     job = store.jobs[job_id]
-    assert job.status is JobStatus.FAILED
+    assert job.status is JobStatus.RETRYING
+    assert job.scheduled_at is not None
+    assert job.finished_at is None
     error = job.last_error
     assert error is not None
     assert error["type"] == "RuntimeError"
     assert error["message"] == "downstream timed out"
     assert error["attempt"] == 1
     assert "Traceback" in error["traceback"]
-    assert events.JOB_FAILED in names(logs)
+    assert names(logs) == [events.JOB_CLAIMED, events.JOB_RETRY_SCHEDULED]
+    # First failure with the default policy: raw 2 s, so 1 to 2 s with equal jitter.
+    assert 1.0 <= logs[1]["retry_in_s"] <= 2.0
+    assert store.dead_letters == []
+
+
+def test_the_last_allowed_attempt_dead_letters_the_job(
+    worker: Worker, store: FakeStore, queue: JournalQueue
+) -> None:
+    job = store.add(job_type="boom", attempts=4, max_attempts=5)
+    queue.publish("default", job.id, 5)
+
+    with capture_logs() as logs:
+        worker.run_once()
+
+    dead = store.jobs[job.id]
+    assert (dead.status, dead.attempts) == (JobStatus.DEAD_LETTERED, 5)
+    assert dead.finished_at is not None
+    assert store.dead_letters == [(job.id, "max_attempts_exceeded")]
+    assert names(logs)[-1] == events.JOB_DEAD_LETTERED
+    assert logs[-1]["log_level"] == "error"
+    assert logs[-1]["reason"] == "max_attempts_exceeded"
+
+
+def test_a_non_retryable_error_fails_at_once_with_attempts_left(
+    worker: Worker, store: FakeStore, queue: JournalQueue
+) -> None:
+    job_id = submit(store, queue, job_type="bad_input", max_attempts=5)
+
+    with capture_logs() as logs:
+        worker.run_once()
+
+    assert store.jobs[job_id].status is JobStatus.FAILED
+    assert store.dead_letters == []
+    assert names(logs)[-1] == events.JOB_FAILED
+
+
+def test_the_retry_delay_follows_the_configured_policy(
+    store: FakeStore, queue: JournalQueue, registry: HandlerRegistry
+) -> None:
+    queue.ensure_groups(["default"])
+    worker = Worker(
+        WorkerConfig(
+            worker_id="w-policy",
+            queues=["default"],
+            block_ms=0,
+            retry_policy=BackoffPolicy(base_seconds=10, cap_seconds=15),
+        ),
+        queue=queue,
+        store=store,
+        registry=registry,
+        backoff=FAST,
+        rng=random.Random(7),
+    )
+    job = store.add(job_type="boom", attempts=2, max_attempts=9)
+    queue.publish("default", job.id, 3)
+
+    with capture_logs() as logs:
+        worker.run_once()
+
+    # Third failure: raw = min(15, 10 * 2**2) = 15, so the delay is 7.5 to 15 s.
+    assert 7.5 <= logs[-1]["retry_in_s"] <= 15
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ from types import FrameType
 import structlog
 
 from queueforge.config import get_settings
+from queueforge.domain.retry import BackoffPolicy
 from queueforge.logging import configure_logging
 from queueforge.persistence.db import create_engine_from_settings, create_session_factory
 from queueforge.queue.redis_client import create_redis_client
@@ -59,6 +60,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             queues=_csv(args.queues),
             block_ms=settings.worker_block_ms,
             lease_seconds=settings.lease_seconds,
+            retry_policy=BackoffPolicy(
+                base_seconds=settings.backoff_base_seconds,
+                cap_seconds=settings.backoff_cap_seconds,
+            ),
         ),
         queue=RedisStreamsQueue(redis),
         store=SqlJobStore(create_session_factory(engine), lease_seconds=settings.lease_seconds),
