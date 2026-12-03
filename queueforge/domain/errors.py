@@ -7,6 +7,8 @@ attempts and lands in the dead-letter queue where a human sees it.
 
 from __future__ import annotations
 
+import traceback
+
 
 class JobError(Exception):
     """Base class for errors raised deliberately by job handlers."""
@@ -24,3 +26,24 @@ class UnknownJobTypeError(NonRetryableError):
     def __init__(self, job_type: str) -> None:
         super().__init__(f"no handler registered for job type {job_type!r}")
         self.job_type = job_type
+
+
+MAX_TRACEBACK_CHARS = 8 * 1024
+MAX_ERROR_MESSAGE_CHARS = 2 * 1024
+
+
+def describe_exception(exc: BaseException, attempt: int) -> dict[str, object]:
+    """The ``last_error`` / ``job_attempts.error`` document for a failed attempt.
+
+    The traceback keeps its *tail* when truncated: the innermost frames, where
+    the error was raised, are the useful part.
+    """
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    if len(formatted) > MAX_TRACEBACK_CHARS:
+        formatted = "...(truncated)\n" + formatted[-MAX_TRACEBACK_CHARS:]
+    return {
+        "type": type(exc).__name__,
+        "message": str(exc)[:MAX_ERROR_MESSAGE_CHARS],
+        "traceback": formatted,
+        "attempt": attempt,
+    }

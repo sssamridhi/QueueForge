@@ -65,7 +65,26 @@ services:
       retries: 10
       start_period: 5s
 
-  # worker (M2) and scheduler (M3) services are added in their milestones.
+  worker:
+    build: .
+    command: ["queueforge-worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
+      REDIS_URL: redis://redis:6379/0
+      WORKER_QUEUES: default
+      LOG_LEVEL: INFO
+      LOG_FORMAT: json
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+    # Time to finish the job in hand after SIGTERM. M4 raises it above the lease.
+    stop_grace_period: 30s
+
+  # The scheduler service is added in M3.
 
 volumes:
   pgdata:

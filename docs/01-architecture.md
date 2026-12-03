@@ -46,7 +46,7 @@ submission, worker liveness, and structured operational logs.
         +------------------------------+              +------------------------------+
         |  PostgreSQL (source of truth)|              |  Redis Streams (delivery)    |
         |  jobs, job_attempts,         |              |  qf:stream:{queue}           |
-        |  workers, dead_letters       |              |  consumer group qf:cg:{queue}|
+        |  workers, dead_letters       |              |  consumer group qf:workers  |
         +--------------+---------------+              +--------------+---------------+
                        |  CAS claim / outcome / heartbeat            |  XREADGROUP / XACK
                        v                                             v
@@ -99,7 +99,7 @@ slots in without touching worker or API code.
 ### Worker (`queueforge.worker`)
 Long-running process. Main loop:
 
-1. `XREADGROUP ... COUNT 1 BLOCK 5000 STREAMS qf:stream:{queue} >`
+1. `XREADGROUP GROUP qf:workers <worker id> COUNT 1 BLOCK 2000 STREAMS qf:stream:{queue} >`
 2. CAS claim in Postgres (`PENDING|QUEUED -> RUNNING`, fenced by attempt number).
    Zero rows updated means duplicate or stale delivery: `XACK` and continue.
 3. Insert `job_attempts` row, start the lease-extension thread.

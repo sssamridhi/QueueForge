@@ -51,8 +51,8 @@ JOB_STATUS = _enum(JobStatus, "job_status")
 ATTEMPT_OUTCOME = _enum(AttemptOutcome, "attempt_outcome")
 WORKER_STATUS = _enum(WorkerStatus, "worker_status")
 
-# none_as_null: Python None becomes SQL NULL, not the JSON value null, so
-# "no result yet" and "the handler returned None" stay distinguishable.
+# none_as_null: Python None becomes SQL NULL, not the JSON value null. Otherwise
+# the column holds two kinds of "nothing" and WHERE result IS NULL misses one.
 NULLABLE_JSONB = JSONB(none_as_null=True)
 
 

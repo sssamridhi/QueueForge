@@ -13,7 +13,7 @@ from queueforge.config import Settings
 
 
 @pytest.fixture
-def http(live_services: Settings, clean_db: Engine) -> Iterator[TestClient]:
+def http(live_services: Settings, clean_db: Engine, clean_redis: object) -> Iterator[TestClient]:
     with TestClient(create_app(live_services)) as client:
         yield client
 
@@ -23,14 +23,15 @@ def submit(http: TestClient, body: dict[str, Any] | None = None, key: str | None
     return http.post("/jobs", json=body or {"job_type": "send_email"}, headers=headers)
 
 
-def test_submit_creates_a_pending_job_and_points_at_it(http: TestClient) -> None:
+def test_submit_creates_a_queued_job_and_points_at_it(http: TestClient) -> None:
     response = submit(http, {"job_type": "send_email", "payload": {"to": "a@example.com"}})
 
     assert response.status_code == 202
     job = response.json()
     assert response.headers["Location"] == f"/jobs/{job['id']}"
     assert "Idempotent-Replayed" not in response.headers
-    assert job["status"] == "PENDING"
+    # Persisted, published to Redis, then marked QUEUED (docs/01 section 1.6).
+    assert job["status"] == "QUEUED"
     assert job["job_type"] == "send_email"
     assert job["payload"] == {"to": "a@example.com"}
     assert job["queue"] == "default"
@@ -54,7 +55,7 @@ def test_get_returns_the_job_with_an_attempt_history(http: TestClient) -> None:
     assert response.status_code == 200
     job = response.json()
     assert job["id"] == created["id"]
-    assert job["status"] == "PENDING"
+    assert job["status"] == "QUEUED"
     assert job["attempt_history"] == []
 
 
@@ -129,6 +130,25 @@ def test_list_filters(http: TestClient) -> None:
     assert count("job_type=email") == 2
     assert count("queue=bulk") == 1
     assert count("job_type=email&queue=default") == 1
-    assert count("status=PENDING") == 3
-    assert count("status=QUEUED") == 0
+    assert count("status=QUEUED") == 3
+    assert count("status=PENDING") == 0
     assert count("status=QUEUED&status=PENDING") == 3
+
+
+def test_submit_while_redis_is_down_is_accepted_and_left_pending(
+    live_services: Settings, clean_db: Engine
+) -> None:
+    """Postgres is the durability boundary: no Redis means later delivery, not refusal."""
+    unreachable = live_services.model_copy(
+        update={
+            "redis_url": "redis://127.0.0.1:1/0",
+            "redis_socket_timeout_seconds": 1.0,
+            "worker_block_ms": 100,
+        }
+    )
+    with TestClient(create_app(unreachable)) as client:
+        response = client.post("/jobs", json={"job_type": "send_email"})
+        assert response.status_code == 202
+        assert response.json()["status"] == "PENDING"
+        fetched = client.get(response.headers["Location"]).json()
+    assert fetched["status"] == "PENDING"

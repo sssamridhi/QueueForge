@@ -20,6 +20,7 @@ from queueforge.config import Settings, get_settings
 from queueforge.logging import configure_logging
 from queueforge.persistence.db import create_engine_from_settings, create_session_factory
 from queueforge.queue.redis_client import create_redis_client
+from queueforge.queue.redis_streams import RedisStreamsQueue
 
 log = structlog.get_logger("queueforge.api")
 
@@ -34,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.engine = create_engine_from_settings(settings)
         app.state.session_factory = create_session_factory(app.state.engine)
         app.state.redis = create_redis_client(settings)
+        app.state.queue = RedisStreamsQueue(app.state.redis)
         log.info(events.API_STARTED, version=__version__, log_format=settings.log_format)
         try:
             yield

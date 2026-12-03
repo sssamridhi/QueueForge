@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy.orm import Session
 
-from queueforge.api.deps import get_session, get_settings
+from queueforge.api.deps import get_queue, get_session, get_settings
 from queueforge.api.errors import ApiError
 from queueforge.api.pagination import InvalidCursorError, decode_cursor, encode_cursor
 from queueforge.api.schemas import (
@@ -19,6 +19,7 @@ from queueforge.api.schemas import (
 from queueforge.config import Settings
 from queueforge.domain.job import JobStatus
 from queueforge.persistence.repositories import JobFilter
+from queueforge.queue.protocol import Queue
 from queueforge.services import jobs as job_service
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -49,6 +50,7 @@ def submit_job(
     body: JobCreate,
     response: Response,
     session: Annotated[Session, Depends(get_session)],
+    queue: Annotated[Queue, Depends(get_queue)],
     settings: Annotated[Settings, Depends(get_settings)],
     idempotency_key: Annotated[
         str | None,
@@ -70,7 +72,7 @@ def submit_job(
     )
     try:
         result = job_service.submit_job(
-            session, command, default_max_attempts=settings.default_max_attempts
+            session, queue, command, default_max_attempts=settings.default_max_attempts
         )
     except job_service.IdempotencyKeyReusedError as exc:
         raise ApiError(

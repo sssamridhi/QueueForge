@@ -9,7 +9,7 @@ anomaly (duplicate, loss, reorder) is absorbed by the Postgres claim protocol.
 | Key / name | Purpose |
 |---|---|
 | `qf:stream:{queue}` | Stream of delivery messages for one named queue (`default` unless the client chooses otherwise). |
-| `qf:cg:{queue}` | The single consumer group on that stream. Created with `XGROUP CREATE qf:stream:{queue} qf:cg:{queue} 0 MKSTREAM`; `BUSYGROUP` is caught and ignored, so every process can create it idempotently on startup. |
+| `qf:workers` | The consumer group, with the same name on every stream. `XREADGROUP` takes one group name for all the streams it reads, so a per-queue group name would make multi-queue workers impossible (found in M2, see docs/06). Created with `XGROUP CREATE qf:stream:{queue} qf:workers 0 MKSTREAM`; `BUSYGROUP` is caught and ignored, so every process can create it idempotently on startup. |
 | consumer name | `workers.id` for workers, `scheduler-{hostname}-{pid}-{hex}` for scheduler replicas. |
 
 The stream is created lazily by the first `XADD` or `XGROUP ... MKSTREAM`. Queue
@@ -37,9 +37,9 @@ XADD qf:stream:default MAXLEN ~ 1000000 *
 | Step | Command | Notes |
 |---|---|---|
 | Publish | `XADD qf:stream:{q} MAXLEN ~ 1000000 * job_id ... attempt ... enqueued_at ...` | Called by API (attempt 1) and scheduler (retries, re-publishes, reclaims). |
-| Consume | `XREADGROUP GROUP qf:cg:{q} {consumer} COUNT 1 BLOCK 5000 STREAMS qf:stream:{q} >` | `>` = only never-delivered entries. `BLOCK 5000` bounds shutdown latency to 5 s. Multiple queues: list several `STREAMS` keys in one call. |
-| Acknowledge | `XACK qf:stream:{q} qf:cg:{q} {id}` | Only after the outcome transaction commits, or immediately after a rejected (duplicate/stale) claim. |
-| Reclaim | `XAUTOCLAIM qf:stream:{q} qf:cg:{q} {scheduler} {min_idle_ms} {cursor} COUNT 100` | Scheduler only. For each reclaimed entry: `XADD` a fresh copy with the same fields, then `XACK` the old id. Loop until the returned cursor is `0-0`. |
+| Consume | `XREADGROUP GROUP qf:workers {consumer} COUNT 1 BLOCK 2000 STREAMS qf:stream:{q} >` | `>` = only never-delivered entries. `BLOCK 2000` (`WORKER_BLOCK_MS`) bounds how long shutdown waits for an idle worker and must stay below the Redis socket timeout. Multiple queues: list several `STREAMS` keys in one call. |
+| Acknowledge | `XACK qf:stream:{q} qf:workers {id}` | Only after the outcome transaction commits, or immediately after a rejected (duplicate/stale) claim. |
+| Reclaim | `XAUTOCLAIM qf:stream:{q} qf:workers {scheduler} {min_idle_ms} {cursor} COUNT 100` | Scheduler only. For each reclaimed entry: `XADD` a fresh copy with the same fields, then `XACK` the old id. Loop until the returned cursor is `0-0`. |
 | Consumer hygiene | `XGROUP DELCONSUMER` on graceful shutdown; scheduler prunes consumers with `idle > 24h AND pending = 0` via `XINFO CONSUMERS`. | Keeps the group's consumer list from growing forever across restarts. |
 
 Why reclaim by **re-publish + ack** rather than letting the scheduler process the

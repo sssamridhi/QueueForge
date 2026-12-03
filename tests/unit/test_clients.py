@@ -22,7 +22,10 @@ FAIL_FAST_BUDGET_SECONDS = 3.0
 
 def test_redis_ping_fails_fast_when_unreachable(clean_env: None) -> None:
     settings = Settings(
-        _env_file=None, redis_url="redis://127.0.0.1:1/0", redis_socket_timeout_seconds=0.5
+        _env_file=None,
+        redis_url="redis://127.0.0.1:1/0",
+        redis_socket_timeout_seconds=0.5,
+        worker_block_ms=100,
     )
     client = create_redis_client(settings)
 

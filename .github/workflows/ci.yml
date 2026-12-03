@@ -80,21 +80,37 @@ jobs:
         run: |
           curl -fsS http://localhost:8000/health | tee health.json
           python3 -c "import json, sys; sys.exit(0 if json.load(open('health.json'))['status'] == 'ok' else 1)"
-      - name: Submit a job, replay it, and read it back
+      - name: Submit a job, replay it, and wait for a worker to finish it
         run: |
           set -eu
-          body='{"job_type":"send_email","payload":{"to":"ci@example.com"}}'
-          code=$(curl -s -o job.json -w '%{http_code}' -X POST http://localhost:8000/jobs \
-            -H 'Content-Type: application/json' -H 'Idempotency-Key: ci-smoke' -d "$body")
+          body='{"job_type":"echo","payload":{"to":"ci@example.com"}}'
+          code=$(curl -s -o job.json -w '%{http_code}' -X POST http://localhost:8000/jobs             -H 'Content-Type: application/json' -H 'Idempotency-Key: ci-smoke' -d "$body")
           test "$code" = 202
           id=$(python3 -c "import json; print(json.load(open('job.json'))['id'])")
-          replay=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/jobs \
-            -H 'Content-Type: application/json' -H 'Idempotency-Key: ci-smoke' -d "$body")
+          replay=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/jobs             -H 'Content-Type: application/json' -H 'Idempotency-Key: ci-smoke' -d "$body")
           test "$replay" = 200
-          curl -fsS "http://localhost:8000/jobs/$id" | tee fetched.json
-          python3 -c "import json, sys; j = json.load(open('fetched.json')); sys.exit(0 if j['status'] == 'PENDING' and j['attempt_history'] == [] else 1)"
+          for _ in $(seq 1 60); do
+            curl -fsS "http://localhost:8000/jobs/$id" > fetched.json
+            status=$(python3 -c "import json; print(json.load(open('fetched.json'))['status'])")
+            [ "$status" = SUCCEEDED ] && break
+            sleep 0.5
+          done
+          cat fetched.json
+          python3 - <<'EOF'
+          import json, sys
+          job = json.load(open("fetched.json"))
+          ok = (
+              job["status"] == "SUCCEEDED"
+              and job["attempts"] == 1
+              and job["result"] == {"to": "ci@example.com"}
+              and len(job["attempt_history"]) == 1
+          )
+          sys.exit(0 if ok else 1)
+          EOF
+      - name: Burst of 300 jobs across two workers, each run exactly once
+        run: python3 scripts/burst.py --jobs 300 --concurrency 16 --timeout 120
       - name: Logs and teardown
         if: always()
         run: |
-          docker compose logs migrate api
+          docker compose logs migrate api worker
           docker compose down -v

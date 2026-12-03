@@ -49,6 +49,20 @@ class Settings(BaseSettings):
     queued_timeout_seconds: int = Field(default=600, ge=1)
     scheduler_tick_seconds: float = Field(default=1.0, gt=0)
 
+    # --- Worker -----------------------------------------------------------------
+    worker_queues: str = Field(
+        default="default", description="Comma-separated queue names this worker consumes."
+    )
+    worker_block_ms: int = Field(
+        default=2000,
+        ge=100,
+        description="XREADGROUP BLOCK time; also how long shutdown waits for an idle worker.",
+    )
+    worker_handler_modules: str = Field(
+        default="queueforge.worker.builtin_handlers",
+        description="Comma-separated modules imported at worker start to register handlers.",
+    )
+
     @field_validator("database_url")
     @classmethod
     def _force_psycopg_driver(cls, value: str) -> str:
@@ -71,6 +85,26 @@ class Settings(BaseSettings):
         if self.backoff_cap_seconds < self.backoff_base_seconds:
             raise ValueError("BACKOFF_CAP_SECONDS must be >= BACKOFF_BASE_SECONDS")
         return self
+
+    @model_validator(mode="after")
+    def _check_block_fits_in_socket_timeout(self) -> Settings:
+        # A blocking XREADGROUP keeps the socket silent for the whole block time;
+        # a shorter socket timeout would turn every idle poll into an error.
+        if self.worker_block_ms / 1000 >= self.redis_socket_timeout_seconds:
+            raise ValueError("WORKER_BLOCK_MS must be below REDIS_SOCKET_TIMEOUT_SECONDS")
+        return self
+
+    @property
+    def worker_queue_list(self) -> list[str]:
+        return _split_csv(self.worker_queues)
+
+    @property
+    def worker_handler_module_list(self) -> list[str]:
+        return _split_csv(self.worker_handler_modules)
+
+
+def _split_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 @lru_cache(maxsize=1)

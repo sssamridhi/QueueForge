@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import redis
 import structlog
 from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.engine import Engine
@@ -138,3 +139,12 @@ def clean_db(migrated_engine: Engine) -> Engine:
     with migrated_engine.begin() as conn:
         conn.execute(text(f"TRUNCATE {', '.join(TABLES)} RESTART IDENTITY CASCADE"))
     return migrated_engine
+
+
+@pytest.fixture
+def clean_redis(live_services: Settings) -> Iterator[redis.Redis]:
+    """A client on the test Redis DB, flushed before the test."""
+    client = create_redis_client(live_services)
+    client.flushdb()
+    yield client
+    client.close()

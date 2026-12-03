@@ -1,19 +1,22 @@
-"""Job use cases: submit, inspect, list."""
+"""Job use cases: submit (insert, publish, mark QUEUED), inspect, list."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from queueforge import events
 from queueforge.domain.idempotency import request_fingerprint
-from queueforge.domain.job import Job, JobAttempt, NewJob
+from queueforge.domain.job import Job, JobAttempt, JobStatus, NewJob
 from queueforge.persistence import repositories
 from queueforge.persistence.repositories import JobFilter, JobPage, KeysetPosition
+from queueforge.queue.protocol import Queue, QueueUnavailableError
 
 log = structlog.get_logger("queueforge.services.jobs")
 
@@ -43,13 +46,13 @@ class SubmitResult:
 
 
 def submit_job(
-    session: Session, command: SubmitJobCommand, *, default_max_attempts: int
+    session: Session, queue: Queue, command: SubmitJobCommand, *, default_max_attempts: int
 ) -> SubmitResult:
-    """Persist a new PENDING job, or return the job an idempotency key already names.
+    """Persist a new job and hand it to the queue, or return the job a key already names.
 
-    The insert commits before anything else happens. From M2 the job is then
-    published to the queue; a worker that receives the message must find the
-    row (docs/01 section 1.6, "commit before enqueue").
+    Order matters (docs/01 section 1.6): the insert commits before publishing, so
+    a worker that receives the message always finds the row. An idempotent
+    replay does not publish again.
     """
     fingerprint = (
         request_fingerprint(
@@ -76,7 +79,7 @@ def submit_job(
     bound = log.bind(job_id=str(job.id), job_type=job.job_type, queue=job.queue)
     if created:
         bound.info(events.JOB_SUBMITTED, idempotency_key=job.idempotency_key)
-        return SubmitResult(job=job, created=True)
+        return SubmitResult(job=enqueue(session, queue, job), created=True)
 
     if job.request_fingerprint != fingerprint:
         bound.warning(events.JOB_IDEMPOTENCY_KEY_REUSED, idempotency_key=command.idempotency_key)
@@ -85,6 +88,46 @@ def submit_job(
 
     bound.info(events.JOB_IDEMPOTENT_REPLAY, idempotency_key=job.idempotency_key)
     return SubmitResult(job=job, created=False)
+
+
+def enqueue(
+    session: Session,
+    queue: Queue,
+    job: Job,
+    *,
+    from_statuses: Sequence[JobStatus] = (JobStatus.PENDING,),
+) -> Job:
+    """Publish the job's next attempt, then mark it QUEUED. Returns the job as it now is.
+
+    Publish first (docs/01 principle 6): a crash in between leaves a message
+    for a PENDING job, which workers may claim, rather than a QUEUED job with
+    no message. Neither step failing loses the job: it is already committed.
+
+    - Queue unreachable: the job stays in its current status; the scheduler's
+      sweeps publish it later (crash matrix rows 1 and 9).
+    - Marking QUEUED finds nothing to update (R1): a worker already claimed the
+      job, possibly finished it. The job is re-read and returned as it is.
+    - Marking QUEUED fails on a database error: the message is out and workers
+      claim from PENDING (crash matrix row 2).
+    """
+    attempt = job.attempts + 1
+    bound = log.bind(job_id=str(job.id), queue=job.queue, attempt=attempt)
+    try:
+        message_id = queue.publish(job.queue, job.id, attempt)
+    except QueueUnavailableError as exc:
+        bound.warning(events.JOB_ENQUEUE_DEFERRED, reason="queue_unavailable", error=str(exc))
+        return job
+
+    try:
+        with session.begin():
+            queued = repositories.mark_queued(session, job.id, from_statuses=from_statuses)
+            current = queued if queued is not None else repositories.get_job(session, job.id)
+    except (OperationalError, InterfaceError) as exc:
+        bound.warning(events.JOB_ENQUEUE_DEFERRED, reason="mark_queued_failed", error=str(exc))
+        return job
+
+    bound.info(events.JOB_ENQUEUED, message_id=message_id, marked_queued=queued is not None)
+    return current if current is not None else job
 
 
 def get_job(session: Session, job_id: uuid.UUID) -> tuple[Job, list[JobAttempt]] | None:

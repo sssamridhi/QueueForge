@@ -15,8 +15,8 @@ PyTest, k6, GitHub Actions.
 | Design (docs 1 to 5) | done |
 | M0 skeleton, config, logging, `/health`, Compose, CI | done |
 | M1 domain model, persistence, REST API, idempotency keys | done |
-| M2 Redis Streams queue and worker | next |
-| M3 retries, backoff, dead-letter queue, scheduler | planned |
+| M2 Redis Streams queue and worker | done |
+| M3 retries, backoff, dead-letter queue, scheduler | next |
 | M4 heartbeats, leases, lost-job recovery, graceful shutdown | planned |
 | M5 hardening, k6 load tests, docs | planned |
 
@@ -44,7 +44,7 @@ Interactive API docs: <http://localhost:8000/docs>.
 Submit a job. The `Idempotency-Key` header is optional and makes retries safe:
 
 ```bash
-curl -s -X POST http://localhost:8000/jobs -H "Content-Type: application/json" -H "Idempotency-Key: order-42" -d '{"job_type": "send_email", "payload": {"to": "user@example.com"}, "max_attempts": 3}'
+curl -s -X POST http://localhost:8000/jobs -H "Content-Type: application/json" -H "Idempotency-Key: order-42" -d '{"job_type": "echo", "payload": {"to": "user@example.com"}, "max_attempts": 3}'
 ```
 
 | Response | Meaning |
@@ -53,6 +53,9 @@ curl -s -X POST http://localhost:8000/jobs -H "Content-Type: application/json" -
 | `200 OK` with `Idempotent-Replayed: true` | Same key and same body as an earlier request: the original job is returned, nothing new is created. |
 | `422` with code `idempotency_key_reused` | Same key, different body. `details.existing_job_id` names the original job. |
 | `422` with `detail` list | The body failed validation. |
+
+A worker picks the job up within milliseconds. `echo` is a built-in handler that
+returns its payload as the result; see [Workers and handlers](#workers-and-handlers).
 
 Read one job, including its attempt history:
 
@@ -64,13 +67,52 @@ List jobs, newest first. Filters combine; `status` may repeat. Follow
 `next_cursor` until it is `null`:
 
 ```bash
-curl -s "http://localhost:8000/jobs?status=PENDING&status=QUEUED&job_type=send_email&limit=50"
+curl -s "http://localhost:8000/jobs?status=SUCCEEDED&status=FAILED&job_type=echo&limit=50"
 ```
 
 Application errors share one shape:
 
 ```json
 {"error": {"code": "job_not_found", "message": "No job with id ...", "details": null}}
+```
+
+## Workers and handlers
+
+`docker compose up` starts two worker replicas. A handler is a plain function
+registered under a job type; it receives the payload and a context with the
+job id, attempt number and a logger, and returns a JSON-serialisable result:
+
+```python
+from queueforge.worker.registry import job_handler
+from queueforge.domain.errors import NonRetryableError
+
+
+@job_handler("send_email")
+def send_email(payload, ctx):
+    if "to" not in payload:
+        raise NonRetryableError("payload needs 'to'")  # never worth retrying
+    ...  # must be idempotent on ctx.job_id: delivery is at-least-once
+    return {"sent": True}
+```
+
+List your modules in `WORKER_HANDLER_MODULES` (comma-separated); the worker
+imports them at startup. A job whose type has no handler fails with
+`UnknownJobTypeError`. Built-in handlers for trying things out:
+
+| Job type | Payload | Does |
+|---|---|---|
+| `echo` | anything | Returns the payload. |
+| `sleep` | `{"seconds": 2.5}` | Sleeps (0 to 300 s), then reports how long. |
+| `fail` | `{"retryable": true, "message": "..."}` | Raises a retryable or non-retryable error. |
+| `flaky` | `{"fail_times": 2}` | Fails the first N attempts, then succeeds. |
+
+Until M3 lands, every failure is final (`FAILED`); retries, backoff and the
+dead-letter queue come next.
+
+Run a burst against the stack and verify each job ran exactly once:
+
+```bash
+python scripts/burst.py --jobs 1000
 ```
 
 ## Local development
@@ -91,6 +133,10 @@ docker compose up -d postgres redis && .venv/Scripts/queueforge-migrate upgrade
 
 ```bash
 .venv/Scripts/uvicorn queueforge.api.app:create_app --factory --reload
+```
+
+```bash
+.venv/Scripts/queueforge-worker --queues default
 ```
 
 Checks, exactly as CI runs them:

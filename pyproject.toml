@@ -32,6 +32,7 @@ dev = [
 
 [project.scripts]
 queueforge-migrate = "queueforge.persistence.migrate:main"
+queueforge-worker = "queueforge.worker.main:main"
 
 [tool.setuptools.packages.find]
 include = ["queueforge*"]
@@ -46,6 +47,7 @@ version = { attr = "queueforge.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra --strict-markers --import-mode=importlib"
 markers = [
     "integration: needs live Postgres and Redis (docker compose up -d postgres redis). Skipped locally when unreachable, required when CI is set.",
@@ -89,6 +91,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["ARG001", "ARG002"]
+"scripts/**" = ["T201"]  # command-line tools print on purpose
 
 [tool.ruff.lint.isort]
 known-first-party = ["queueforge"]

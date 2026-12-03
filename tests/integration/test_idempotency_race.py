@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from queueforge.config import Settings
 from queueforge.persistence.db import create_session_factory
+from queueforge.queue.memory import InMemoryQueue
 from queueforge.services.jobs import (
     IdempotencyKeyReusedError,
     SubmitJobCommand,
@@ -40,12 +41,13 @@ def _race(
     results: list[SubmitResult] = []
     errors: list[Exception] = []
     lock = threading.Lock()
+    queue = InMemoryQueue()
 
     def worker(command: SubmitJobCommand) -> None:
         barrier.wait()
         with factory() as session:
             try:
-                result = submit_job(session, command, default_max_attempts=5)
+                result = submit_job(session, queue, command, default_max_attempts=5)
             except Exception as exc:
                 with lock:
                     errors.append(exc)

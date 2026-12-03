@@ -9,14 +9,23 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
-from sqlalchemy import Uuid, literal, select, tuple_
+from sqlalchemy import Uuid, func, literal, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from queueforge.domain.job import AttemptOutcome, Job, JobAttempt, JobStatus, NewJob
-from queueforge.persistence.models import JobAttemptRow, JobRow
+from queueforge.domain.job import (
+    AttemptOutcome,
+    Job,
+    JobAttempt,
+    JobStatus,
+    NewJob,
+    WorkerStatus,
+)
+from queueforge.domain.state_machine import CLAIMABLE_STATUSES, transition
+from queueforge.persistence.models import JobAttemptRow, JobRow, WorkerRow
 
 # Re-reading after an idempotency conflict only fails if the conflicting row was
 # deleted in between, which needs a purge racing a submit. Bounded retry.
@@ -192,3 +201,210 @@ def list_jobs(
         else None
     )
     return JobPage(items=items, next_position=next_position)
+
+
+# --- Claim protocol (docs/03 section 3.4) -----------------------------------------
+#
+# Every status write below names the status it expects in its WHERE clause, and
+# the worker-side writes also name the owner and the attempt. Zero rows updated
+# is a normal answer ("someone else got there first"), never an error.
+
+
+def _expect_transition(sources: Sequence[JobStatus], target: JobStatus) -> None:
+    for source in sources:
+        transition(source, target)
+
+
+def mark_queued(
+    session: Session,
+    job_id: uuid.UUID,
+    *,
+    from_statuses: Sequence[JobStatus] = (JobStatus.PENDING,),
+) -> Job | None:
+    """``status -> QUEUED`` only if the job is still in one of ``from_statuses``.
+
+    R1: the API marks QUEUED after publishing, by which time a fast worker may
+    already have claimed or finished the job. The guard makes that a no-op.
+    """
+    _expect_transition(from_statuses, JobStatus.QUEUED)
+    row = session.scalars(
+        update(JobRow)
+        .where(JobRow.id == job_id, JobRow.status.in_(list(from_statuses)))
+        .values(status=JobStatus.QUEUED)
+        .returning(JobRow),
+        execution_options={"synchronize_session": False},
+    ).one_or_none()
+    return to_job(row) if row is not None else None
+
+
+def claim_job(
+    session: Session,
+    job_id: uuid.UUID,
+    *,
+    message_attempt: int,
+    worker_id: str,
+    lease: timedelta,
+) -> Job | None:
+    """Compare-and-set ``PENDING|QUEUED -> RUNNING`` fenced by the attempt number.
+
+    Returns the claimed job, or None if the message is a duplicate (R2) or
+    stale (R3). Also inserts the ``job_attempts`` row in the same transaction;
+    its unique key is the backstop if the fence were ever bypassed.
+    """
+    row = session.scalars(
+        update(JobRow)
+        .where(
+            JobRow.id == job_id,
+            JobRow.status.in_(list(CLAIMABLE_STATUSES)),
+            JobRow.attempts == message_attempt - 1,
+        )
+        .values(
+            status=JobStatus.RUNNING,
+            attempts=JobRow.attempts + 1,
+            locked_by=worker_id,
+            locked_at=func.now(),
+            lease_expires_at=func.now() + lease,
+            started_at=func.coalesce(JobRow.started_at, func.now()),
+        )
+        .returning(JobRow),
+        execution_options={"synchronize_session": False},
+    ).one_or_none()
+    if row is None:
+        return None
+    session.execute(
+        pg_insert(JobAttemptRow).values(
+            job_id=job_id, attempt_number=row.attempts, worker_id=worker_id
+        )
+    )
+    session.execute(
+        update(WorkerRow).where(WorkerRow.id == worker_id).values(current_job_id=job_id)
+    )
+    return to_job(row)
+
+
+def _finish(
+    session: Session,
+    *,
+    job_id: uuid.UUID,
+    attempt: int,
+    worker_id: str,
+    target: JobStatus,
+    outcome: AttemptOutcome,
+    job_values: dict[str, object],
+    attempt_error: dict[str, Any] | None,
+    counter: str,
+) -> Job | None:
+    """Fenced ``RUNNING -> target``: only the owner of this exact attempt may write it.
+
+    Zero rows means the lease was lost and the job may belong to someone else
+    now (R13); the caller discards its result.
+    """
+    transition(JobStatus.RUNNING, target)
+    row = session.scalars(
+        update(JobRow)
+        .where(
+            JobRow.id == job_id,
+            JobRow.status == JobStatus.RUNNING,
+            JobRow.locked_by == worker_id,
+            JobRow.attempts == attempt,
+        )
+        .values(
+            status=target,
+            locked_by=None,
+            locked_at=None,
+            lease_expires_at=None,
+            **job_values,
+        )
+        .returning(JobRow),
+        execution_options={"synchronize_session": False},
+    ).one_or_none()
+    if row is None:
+        return None
+    session.execute(
+        update(JobAttemptRow)
+        .where(
+            JobAttemptRow.job_id == job_id,
+            JobAttemptRow.attempt_number == attempt,
+            JobAttemptRow.outcome == AttemptOutcome.RUNNING,
+        )
+        .values(outcome=outcome, error=attempt_error, finished_at=func.now())
+    )
+    column = getattr(WorkerRow, counter)
+    session.execute(
+        update(WorkerRow)
+        .where(WorkerRow.id == worker_id)
+        .values({counter: column + 1, "current_job_id": None})
+    )
+    return to_job(row)
+
+
+def complete_job(
+    session: Session, job_id: uuid.UUID, *, attempt: int, worker_id: str, result: Any
+) -> Job | None:
+    return _finish(
+        session,
+        job_id=job_id,
+        attempt=attempt,
+        worker_id=worker_id,
+        target=JobStatus.SUCCEEDED,
+        outcome=AttemptOutcome.SUCCEEDED,
+        job_values={"result": result, "finished_at": func.now()},
+        attempt_error=None,
+        counter="succeeded_count",
+    )
+
+
+def fail_job(
+    session: Session,
+    job_id: uuid.UUID,
+    *,
+    attempt: int,
+    worker_id: str,
+    error: dict[str, Any],
+) -> Job | None:
+    """Terminal failure. M3 replaces the fixed FAILED target with the retry decision."""
+    return _finish(
+        session,
+        job_id=job_id,
+        attempt=attempt,
+        worker_id=worker_id,
+        target=JobStatus.FAILED,
+        outcome=AttemptOutcome.FAILED,
+        job_values={"last_error": error, "finished_at": func.now()},
+        attempt_error=error,
+        counter="failed_count",
+    )
+
+
+# --- Workers ----------------------------------------------------------------------
+
+
+def register_worker(
+    session: Session, *, worker_id: str, hostname: str, pid: int, queues: Sequence[str]
+) -> None:
+    """Insert the worker as alive. Idempotent, so ``Worker.start`` may retry after a
+    commit whose acknowledgement was lost without tripping over its own row."""
+    insert = pg_insert(WorkerRow).values(
+        id=worker_id, hostname=hostname, pid=pid, queues=list(queues)
+    )
+    session.execute(
+        insert.on_conflict_do_update(
+            index_elements=[WorkerRow.id],
+            set_={
+                "hostname": insert.excluded.hostname,
+                "pid": insert.excluded.pid,
+                "queues": insert.excluded.queues,
+                "status": WorkerStatus.ALIVE,
+                "last_heartbeat_at": func.now(),
+                "stopped_at": None,
+            },
+        )
+    )
+
+
+def mark_worker_stopped(session: Session, worker_id: str) -> None:
+    session.execute(
+        update(WorkerRow)
+        .where(WorkerRow.id == worker_id)
+        .values(status=WorkerStatus.DEAD, stopped_at=func.now(), current_job_id=None)
+    )
