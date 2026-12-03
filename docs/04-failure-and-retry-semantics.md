@@ -5,7 +5,7 @@
 | Outcome of an attempt | How it is produced | Effect |
 |---|---|---|
 | Success | Handler returns (value becomes `result`, must be JSON-serialisable and at most 64 KiB). | `SUCCEEDED` |
-| Non-retryable failure | Handler raises `NonRetryableError`; or `job_type` has no registered handler (`UnknownJobType`); or the handler's declared payload schema rejects the payload. | `FAILED` (terminal, not dead-lettered) |
+| Non-retryable failure | Handler raises `NonRetryableError`; or `job_type` has no registered handler (`UnknownJobTypeError`); or the handler's declared payload schema rejects the payload. | `FAILED` (terminal, not dead-lettered) |
 | Retryable failure | Handler raises `RetryableError`, **or any other `Exception`**. | Retry policy (section 4.3) |
 | Lost attempt | Lease expired without an outcome (worker crashed, was `SIGKILL`ed, lost its DB connection for too long, or starved its lease thread). Detected by the scheduler. | Retry policy with error `{"type": "LeaseExpired"}` and `job_attempts.outcome='lost'` |
 | Interrupted | `KeyboardInterrupt` / `SystemExit` inside the handler (forced shutdown). | Not treated as a job failure. Propagates to the shutdown path; the attempt becomes lost and the lease path recovers it. |
@@ -147,7 +147,7 @@ a test that reproduces it.
 | R2 | Same message delivered to two workers (reclaim or re-publish while the original consumer is fine) | Two workers run the same attempt | CAS claim: only one `UPDATE` matches `status IN (PENDING,QUEUED) AND attempts = a-1`. Backstop: `UNIQUE (job_id, attempt_number)`. |
 | R3 | Stale message from attempt `n` arrives after attempt `n+1` was enqueued | Old attempt restarts a job that has moved on | Fencing token: `attempts = a-1` fails because `attempts` is already `n`. |
 | R4 | Two scheduler replicas pick up the same due job | Double `XADD`, or both mark it | `SELECT ... FOR UPDATE SKIP LOCKED` in batches of 100; the second replica skips locked rows. Even if a duplicate `XADD` slipped through, CAS rejects the second delivery. |
-| R5 | Two `POST /jobs` with the same `Idempotency-Key` arrive concurrently | Two jobs created | Partial unique index; the loser catches `IntegrityError`, re-reads by key, returns the winner with `200`. |
+| R5 | Two `POST /jobs` with the same `Idempotency-Key` arrive concurrently | Two jobs created | Partial unique index with `INSERT ... ON CONFLICT DO NOTHING RETURNING`: the second insert waits on the first, returns no row, and re-reads the winner. Same fingerprint `200`, different `422`. |
 | R6 | Two processes call `XGROUP CREATE` at once | Second raises `BUSYGROUP` | Catch and ignore. |
 | R7 | Lease-extension thread fires after the outcome commit | Lease "extended" on a finished job | Extension is fenced on `status='RUNNING' AND locked_by=me AND attempts=n`: 0 rows. The thread is also stopped before the next read. |
 | R8 | Lease-extension fires after the scheduler expired the lease and another worker claimed `n+1` | Original worker "revives" its lease on someone else's attempt | Same fence: `attempts` is now `n+1` and `locked_by` differs, so 0 rows; the worker sets `ctx.lease_lost`. |

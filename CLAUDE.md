@@ -20,8 +20,17 @@ update them in the same change when behaviour diverges.
 
 ## Layering (enforced by import-linter)
 `domain` imports nothing from the project. `persistence`, `queue` → `domain`.
-`api`, `worker`, `scheduler` → `persistence`, `queue`, `domain`. Nothing imports
-`api`, `worker`, or `scheduler`.
+`services` → `persistence`, `queue`, `domain`. `api`, `worker`, `scheduler` →
+everything below them. Siblings in a layer never import each other. Nothing
+imports `api`, `worker`, or `scheduler`.
+
+## Tests
+- Integration tests use the `<db>_test` database and Redis DB 15, created on
+  demand; they never touch development data. Anything under `tests/integration`
+  is marked `integration` automatically.
+- Log event names live in `queueforge/events.py`; tests assert on them.
+- Record each milestone's race analysis and findings in
+  `docs/06-implementation-notes.md` before implementing it.
 
 ## Environment
 - Local Python is 3.10; write 3.10-compatible code (no `StrEnum`, no bare `Self`).

@@ -31,8 +31,8 @@ submission, worker liveness, and structured operational logs.
    component ever compares its own wall clock to a stored timestamp, so host clock
    skew cannot cause premature or missed expiry.
 8. **Strict layering.** `domain` has no I/O and no framework imports. `api`,
-   `worker`, `scheduler`, `queue`, and `persistence` depend on `domain`. Nothing
-   depends on `api`, `worker`, or `scheduler`.
+   `worker`, `scheduler`, `services`, `queue`, and `persistence` depend on
+   `domain`. Nothing depends on `api`, `worker`, or `scheduler`.
 
 ## 1.2 Component diagram
 
@@ -136,16 +136,21 @@ queueforge/
   __init__.py
   config.py            # pydantic-settings: DATABASE_URL, REDIS_URL, lease/grace tunables
   logging.py           # structlog JSON, context binding (job_id, attempt, worker_id)
+  events.py            # log event names, asserted on by tests
   domain/
-    job.py             # Job dataclass, JobStatus enum
-    state_machine.py   # ALLOWED_TRANSITIONS, transition(), TERMINAL statuses
+    job.py             # Job, NewJob, JobAttempt dataclasses; JobStatus enum
+    state_machine.py   # ALLOWED_TRANSITIONS, transition(), CLAIMABLE_STATUSES
     retry.py           # BackoffPolicy, decide_after_failure()
-    errors.py          # RetryableError, NonRetryableError, UnknownJobType
+    errors.py          # RetryableError, NonRetryableError, UnknownJobTypeError
+    idempotency.py     # canonical JSON, request fingerprint
+  services/
+    jobs.py            # submit_job(), get_job(), list_jobs(); later enqueue()
   persistence/
-    db.py              # engine, session factory, unit of work
-    models.py          # SQLAlchemy ORM models
-    repositories.py    # claim_job(), finish_job(), sweep_*(), idempotent_insert()
-    migrations/        # Alembic
+    db.py              # engine, session factory
+    models.py          # SQLAlchemy ORM models (JobRow, ...)
+    repositories.py    # insert_job(), list_jobs(); later claim_job(), finish_job(), sweeps
+    migrate.py         # queueforge-migrate CLI (Alembic configured in code)
+    migrations/        # Alembic environment and versions, shipped in the package
   queue/
     protocol.py        # Queue protocol + Message dataclass
     redis_streams.py   # Redis Streams adapter
@@ -155,6 +160,8 @@ queueforge/
     routes/jobs.py     # POST /jobs, GET /jobs/{id}, GET /jobs
     routes/health.py
     schemas.py         # request/response models
+    errors.py          # {"error": {code, message, details}} envelope
+    pagination.py      # opaque keyset cursors
     deps.py            # session + queue dependencies
   worker/
     main.py            # CLI entrypoint: queueforge-worker --queues default
@@ -169,16 +176,28 @@ tests/
   unit/                # no Docker: domain, backoff, state machine, fake queue
   integration/         # real Postgres + Redis via Compose: API, worker, scheduler
   load/                # k6 scripts
-docker-compose.yml     # postgres, redis (AOF on), api, worker (x2), scheduler
+docker-compose.yml     # postgres, redis (AOF on), migrate (one-shot), api, worker (x2), scheduler
 Dockerfile
 pyproject.toml
 .github/workflows/ci.yml
 docs/
 ```
 
-Dependency direction: `api`, `worker`, `scheduler` depend on `persistence`,
-`queue`, `domain`. `persistence` and `queue` depend on `domain`. `domain` depends
-on nothing in the project. Enforced by an import-linter contract in CI.
+Dependency direction, top to bottom, enforced by an import-linter contract in CI:
+
+| Layer | Packages | May import |
+|---|---|---|
+| Entrypoints | `api`, `worker`, `scheduler` (independent of each other) | everything below |
+| Application services | `services` | `persistence`, `queue`, `domain` |
+| Adapters | `persistence`, `queue` (independent of each other) | `domain` |
+| Domain | `domain` | nothing in the project; no frameworks, no I/O |
+
+`config`, `logging` and `events` sit outside the layers and may be imported
+anywhere except `domain`.
+
+`services` was added in M1 (see [06-implementation-notes.md](06-implementation-notes.md)):
+the API and the scheduler both need "publish, then mark QUEUED", and sibling
+entrypoints may not share code directly.
 
 ## 1.5 Key decisions and the alternatives rejected
 
@@ -196,20 +215,22 @@ on nothing in the project. Enforced by an import-linter contract in CI.
 
 1. Validate body into `JobCreate` (`job_type`, `payload`, optional `queue`,
    `max_attempts`, `Idempotency-Key` header).
-2. If an idempotency key is present, look up an existing job by key.
-   Same request fingerprint: return the existing job, `200`. Different
-   fingerprint: `422`.
-3. Transaction: `INSERT INTO jobs (... status='PENDING')`. Commit.
-   **Commit before enqueue**, otherwise a fast worker could receive the message and
-   find no row.
+2. Transaction: `INSERT INTO jobs (... status='PENDING')`. With an idempotency
+   key the insert is `ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT
+   NULL DO NOTHING RETURNING *`. No row back means the key exists: read that job.
+   Same request fingerprint: return it with `200`. Different fingerprint: `422`.
+3. Commit. **Commit before enqueue**, otherwise a fast worker could receive the
+   message and find no row.
 4. `XADD qf:stream:{queue} * job_id ... attempt 1`. On success,
    `UPDATE jobs SET status='QUEUED' WHERE id=:id AND status='PENDING'`.
    On Redis failure: log at WARNING, leave `PENDING`, still return `202`.
 5. Return `202 Accepted` with the job representation and `Location: /jobs/{id}`.
 
-If two requests with the same idempotency key race, both miss the lookup and both
-`INSERT`; the partial unique index rejects one with an integrity error, which the
-API catches, re-reads, and answers with the existing job.
+If two requests with the same idempotency key race, Postgres makes the second
+insert wait on the first transaction's uncommitted index entry. When the first
+commits, the second insert does nothing and the follow-up read (a fresh snapshot
+under read committed) finds the winner. No transaction aborts and nothing is
+logged as an error. Full analysis: [06-implementation-notes.md](06-implementation-notes.md), M1.
 
 ## 1.7 Job execution flow (worker)
 

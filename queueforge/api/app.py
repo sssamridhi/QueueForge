@@ -13,11 +13,12 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI
 
-from queueforge import __version__
-from queueforge.api.routes import health
+from queueforge import __version__, events
+from queueforge.api.errors import install_error_handlers
+from queueforge.api.routes import health, jobs
 from queueforge.config import Settings, get_settings
 from queueforge.logging import configure_logging
-from queueforge.persistence.db import create_engine_from_settings
+from queueforge.persistence.db import create_engine_from_settings, create_session_factory
 from queueforge.queue.redis_client import create_redis_client
 
 log = structlog.get_logger("queueforge.api")
@@ -31,14 +32,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = settings
         app.state.engine = create_engine_from_settings(settings)
+        app.state.session_factory = create_session_factory(app.state.engine)
         app.state.redis = create_redis_client(settings)
-        log.info("api.started", version=__version__, log_format=settings.log_format)
+        log.info(events.API_STARTED, version=__version__, log_format=settings.log_format)
         try:
             yield
         finally:
             app.state.engine.dispose()
             app.state.redis.close()
-            log.info("api.stopped")
+            log.info(events.API_STOPPED)
 
     app = FastAPI(
         title="QueueForge",
@@ -46,5 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Distributed background-job processing platform.",
         lifespan=lifespan,
     )
+    install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(jobs.router)
     return app

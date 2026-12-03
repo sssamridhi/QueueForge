@@ -29,6 +29,17 @@ services:
       timeout: 3s
       retries: 10
 
+  migrate:
+    build: .
+    command: ["queueforge-migrate", "upgrade"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
+      LOG_FORMAT: json
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build: .
     environment:
@@ -39,8 +50,8 @@ services:
     ports:
       - "8000:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     healthcheck:

@@ -30,8 +30,14 @@ dev = [
     "import-linter>=2.0",
 ]
 
+[project.scripts]
+queueforge-migrate = "queueforge.persistence.migrate:main"
+
 [tool.setuptools.packages.find]
 include = ["queueforge*"]
+
+[tool.setuptools.package-data]
+"queueforge.persistence.migrations" = ["script.py.mako"]
 
 [tool.setuptools.dynamic]
 version = { attr = "queueforge.__version__" }
@@ -40,7 +46,7 @@ version = { attr = "queueforge.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers --import-mode=importlib"
 markers = [
     "integration: needs live Postgres and Redis (docker compose up -d postgres redis). Skipped locally when unreachable, required when CI is set.",
 ]
@@ -103,10 +109,11 @@ root_package = "queueforge"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: entrypoints -> adapters -> domain"
+name = "Layers: entrypoints -> services -> adapters -> domain"
 type = "layers"
 layers = [
     "queueforge.api | queueforge.worker | queueforge.scheduler",
+    "queueforge.services",
     "queueforge.persistence | queueforge.queue",
     "queueforge.domain",
 ]

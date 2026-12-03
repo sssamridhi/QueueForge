@@ -1,9 +1,10 @@
-"""Database engine construction and liveness probe."""
+"""Database engine and session construction, and a liveness probe."""
 
 from __future__ import annotations
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
 from queueforge.config import Settings
 
@@ -16,6 +17,15 @@ def create_engine_from_settings(settings: Settings) -> Engine:
         pool_pre_ping=True,
         connect_args={"connect_timeout": settings.db_connect_timeout_seconds},
     )
+
+
+def create_session_factory(engine: Engine) -> sessionmaker[Session]:
+    """Sessions never auto-begin work the caller did not ask for: use ``session.begin()``.
+
+    ``expire_on_commit=False`` because repositories convert rows to domain objects
+    inside the transaction and nothing touches ORM instances after commit.
+    """
+    return sessionmaker(bind=engine, expire_on_commit=False)
 
 
 def ping(engine: Engine) -> None:

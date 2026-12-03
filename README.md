@@ -14,8 +14,8 @@ PyTest, k6, GitHub Actions.
 |---|---|
 | Design (docs 1 to 5) | done |
 | M0 skeleton, config, logging, `/health`, Compose, CI | done |
-| M1 domain model, persistence, REST API | next |
-| M2 Redis Streams queue and worker | planned |
+| M1 domain model, persistence, REST API, idempotency keys | done |
+| M2 Redis Streams queue and worker | next |
 | M3 retries, backoff, dead-letter queue, scheduler | planned |
 | M4 heartbeats, leases, lost-job recovery, graceful shutdown | planned |
 | M5 hardening, k6 load tests, docs | planned |
@@ -39,6 +39,40 @@ The response reports each dependency separately. Postgres down means `down`
 
 Interactive API docs: <http://localhost:8000/docs>.
 
+## Using the API
+
+Submit a job. The `Idempotency-Key` header is optional and makes retries safe:
+
+```bash
+curl -s -X POST http://localhost:8000/jobs -H "Content-Type: application/json" -H "Idempotency-Key: order-42" -d '{"job_type": "send_email", "payload": {"to": "user@example.com"}, "max_attempts": 3}'
+```
+
+| Response | Meaning |
+|---|---|
+| `202 Accepted` | New job created. `Location` points at it. |
+| `200 OK` with `Idempotent-Replayed: true` | Same key and same body as an earlier request: the original job is returned, nothing new is created. |
+| `422` with code `idempotency_key_reused` | Same key, different body. `details.existing_job_id` names the original job. |
+| `422` with `detail` list | The body failed validation. |
+
+Read one job, including its attempt history:
+
+```bash
+curl -s http://localhost:8000/jobs/<id>
+```
+
+List jobs, newest first. Filters combine; `status` may repeat. Follow
+`next_cursor` until it is `null`:
+
+```bash
+curl -s "http://localhost:8000/jobs?status=PENDING&status=QUEUED&job_type=send_email&limit=50"
+```
+
+Application errors share one shape:
+
+```json
+{"error": {"code": "job_not_found", "message": "No job with id ...", "details": null}}
+```
+
 ## Local development
 
 ```bash
@@ -49,7 +83,11 @@ python -m venv .venv
 .venv/Scripts/pip install -e ".[dev]"
 ```
 
-Run the API against the Compose services (`docker compose up -d postgres redis`):
+Apply migrations to the Compose database, then run the API against it:
+
+```bash
+docker compose up -d postgres redis && .venv/Scripts/queueforge-migrate upgrade
+```
 
 ```bash
 .venv/Scripts/uvicorn queueforge.api.app:create_app --factory --reload
@@ -81,6 +119,7 @@ lists them all with explanations. Copy it to `.env` to override locally.
 3. [Queue semantics](docs/03-queue-semantics.md): Redis Streams usage, the claim protocol, leases, delivery guarantees.
 4. [Failure and retry semantics](docs/04-failure-and-retry-semantics.md): error taxonomy, backoff, dead-letter queue, crash matrix, race conditions.
 5. [Milestone plan](docs/05-milestones.md): scope, races to explain, and tests for each milestone.
+6. [Implementation notes](docs/06-implementation-notes.md): per-milestone race analysis, measurements, and design changes made while building.
 
 ## Job lifecycle
 
