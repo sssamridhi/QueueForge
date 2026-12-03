@@ -18,6 +18,7 @@ from types import FrameType
 
 import structlog
 
+from queueforge import events
 from queueforge.config import get_settings
 from queueforge.domain.retry import BackoffPolicy
 from queueforge.logging import configure_logging
@@ -43,10 +44,10 @@ def make_stop_handler(
     def handle(signum: int, _frame: FrameType | None) -> None:
         name = signal.Signals(signum).name
         if stop.is_set():
-            log.warning("worker.hard_exit", signal=name)
+            log.warning(events.WORKER_HARD_EXIT, signal=name)
             hard_exit(1)
             return
-        log.info("worker.stop_requested", signal=name)
+        log.info(events.WORKER_STOP_REQUESTED, signal=name)
         stop.set()
 
     return handle
@@ -80,6 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             block_ms=settings.worker_block_ms,
             lease_seconds=settings.lease_seconds,
             heartbeat_seconds=settings.worker_heartbeat_seconds,
+            liveness_file=settings.liveness_file,
             retry_policy=BackoffPolicy(
                 base_seconds=settings.backoff_base_seconds,
                 cap_seconds=settings.backoff_cap_seconds,

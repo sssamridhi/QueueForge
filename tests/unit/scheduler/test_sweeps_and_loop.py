@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from pathlib import Path
 
 import pytest
 from structlog.testing import capture_logs
@@ -142,6 +144,28 @@ def test_run_ticks_until_stopped(store: FakeSweepStore, queue: InMemoryQueue) ->
     seen = [entry["event"] for entry in logs]
     assert seen[0] == events.SCHEDULER_STARTED
     assert seen[-1] == events.SCHEDULER_STOPPED
+
+
+def test_run_touches_the_liveness_file_after_every_tick_even_when_the_database_is_down(
+    store: FakeSweepStore, queue: InMemoryQueue, tmp_path: Path
+) -> None:
+    alive = tmp_path / "alive"
+    store.outage = True  # every tick fails
+    scheduler = Scheduler(
+        SchedulerConfig(scheduler_id="s1", tick_seconds=0.01, liveness_file=str(alive)),
+        store=store,
+        queue=queue,
+    )
+    thread = threading.Thread(target=scheduler.run)
+
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not alive.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    scheduler.stop.set()
+    thread.join(timeout=5)
+
+    assert alive.exists()
 
 
 @pytest.mark.parametrize("field", ["batch_size", "max_batches"])

@@ -28,12 +28,14 @@ class HeartbeatThread:
         interval: float,
         log: Any,
         on_missing: Callable[[], None] | None = None,
+        on_beat: Callable[[], None] | None = None,
     ) -> None:
         self._store = store
         self._worker_id = worker_id
         self._interval = interval
         self._log = log
         self._on_missing = on_missing
+        self._on_beat = on_beat
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name=f"heartbeat-{worker_id}", daemon=True
@@ -57,7 +59,7 @@ class HeartbeatThread:
             # The dead-worker sweep gave up on us during a stall; we are back.
             self._log.warning(events.WORKER_REVIVED)
         elif result == "missing":
-            self._log.error("worker.row_missing")
+            self._log.error(events.WORKER_ROW_MISSING)
             if self._on_missing is not None:
                 self._on_missing()
         else:
@@ -66,6 +68,10 @@ class HeartbeatThread:
     def _run(self) -> None:
         while not self._stop.wait(self._interval):
             self.beat()
+            if self._on_beat is not None:
+                # After every beat, whatever the database said: the health check
+                # asks whether this thread still runs, not whether Postgres is up.
+                self._on_beat()
 
 
 class LeaseKeeper:

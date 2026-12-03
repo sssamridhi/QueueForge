@@ -74,8 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and start the stack, waiting for health checks
-        run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Build and start the stack, waiting for every health check
+        run: docker compose up -d --build --wait --wait-timeout 180
       - name: /health must report ok
         run: |
           curl -fsS http://localhost:8000/health | tee health.json
@@ -107,6 +107,10 @@ jobs:
           )
           sys.exit(0 if ok else 1)
           EOF
+      - name: k6 load test, exactly as the README runs it (20 jobs/s for 60 s)
+        run: docker compose run --rm k6
+      - name: queueforge purge runs in the image
+        run: docker compose run --rm migrate queueforge purge --older-than 1h --dry-run
       - name: Burst of 300 jobs across two workers, each run exactly once
         run: python3 scripts/burst.py --jobs 300 --concurrency 16 --timeout 120
       - name: Retries with backoff, then the dead-letter queue (two schedulers)

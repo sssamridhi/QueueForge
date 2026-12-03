@@ -31,6 +31,8 @@ dev = [
 ]
 
 [project.scripts]
+queueforge = "queueforge.cli:main"
+# Aliases from M1 to M4, kept so existing deployments keep working.
 queueforge-migrate = "queueforge.persistence.migrate:main"
 queueforge-worker = "queueforge.worker.main:main"
 queueforge-scheduler = "queueforge.scheduler.main:main"
@@ -113,9 +115,10 @@ root_package = "queueforge"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: entrypoints -> services -> adapters -> domain"
+name = "Layers: cli -> entrypoints -> services -> adapters -> domain"
 type = "layers"
 layers = [
+    "queueforge.cli",
     "queueforge.api | queueforge.worker | queueforge.scheduler",
     "queueforge.services",
     "queueforge.persistence | queueforge.queue",
@@ -137,3 +140,9 @@ forbidden_modules = [
     "uvicorn",
     "structlog",
 ]
+
+[[tool.importlinter.contracts]]
+name = "The CLI does not import the API (uvicorn serves it from its import string)"
+type = "forbidden"
+source_modules = ["queueforge.cli"]
+forbidden_modules = ["queueforge.api"]

@@ -80,6 +80,9 @@ CREATE INDEX jobs_sweep_queued_idx  ON jobs (updated_at)       WHERE status = 'Q
 CREATE INDEX jobs_list_idx        ON jobs (created_at DESC, id DESC);
 CREATE INDEX jobs_status_list_idx ON jobs (status, created_at DESC, id DESC);
 CREATE INDEX jobs_type_list_idx   ON jobs (job_type, created_at DESC, id DESC);
+
+-- Purge: terminal jobs oldest first (migration 0002).
+CREATE INDEX jobs_finished_idx    ON jobs (finished_at) WHERE finished_at IS NOT NULL;
 ```
 
 `updated_at` trigger (the `PENDING` and `QUEUED` sweeps depend on it being
@@ -224,5 +227,6 @@ Enforced by constraints where possible, by tests otherwise:
 ## 2.5 Sizing and retention
 
 - `payload` and `result` are capped at 64 KiB by API validation; `last_error.traceback` is truncated to 8 KiB.
-- No automatic purge in v1. A `queueforge purge --older-than 30d` command for terminal jobs is on the later list; `ON DELETE CASCADE` makes it a single statement.
+- No automatic purge. `queueforge purge --older-than 30d` (run it from cron) deletes `SUCCEEDED` and `FAILED` jobs whose `finished_at` is older than the cutoff, `DEAD_LETTERED` ones too with `--include-dead-letters`, and `dead` worker rows whose last heartbeat is older than the cutoff. `ON DELETE CASCADE` takes each job's attempts and dead letters with it. It deletes in batches of `--batch-size` (default 500), each its own transaction, selected `FOR UPDATE SKIP LOCKED`. The cutoff must be at least one hour. Races R16 to R20 in docs/04.
+- `jobs_finished_idx` (partial, `finished_at` where it is set, migration 0002) serves purge's oldest-first scan.
 - Expected write pattern per job: 1 insert + about 3 status updates + 1 attempt insert + about 4 lease extensions per minute of runtime. Postgres handles thousands of jobs per second of this shape on a laptop; the k6 milestone measures it.

@@ -111,7 +111,9 @@ This lives in `domain.retry.decide_after_failure()` as a pure function returning
   (`max_attempts = attempts + original_max_attempts`), publishes attempt
   `attempts + 1`, and moves the job to `QUEUED`. Attempt numbers keep increasing so
   `job_attempts` history stays intact and unique.
-- **Retention:** none automatic in v1.
+- **Retention:** none automatic. `queueforge purge --include-dead-letters` deletes
+  dead-lettered jobs, with their `dead_letters` rows, older than its cutoff (M5,
+  docs/02 section 2.5). Without the flag they are kept.
 
 ## 4.6 Crash matrix
 
@@ -135,6 +137,7 @@ whether the handler may run more than once.
 | 13 | `SIGKILL` during a job (grace period exceeded) | Same as 4 | Lease | Yes |
 | 14 | Handler raises `NonRetryableError` | `FAILED` | Client fixes input and resubmits | No |
 | 15 | Handler fails `max_attempts` times | `DEAD_LETTERED` | Operator inspects, replays | Not applicable |
+| 16 | `queueforge purge` dies mid-run | Some batches deleted (each with its attempts and dead letters), the rest untouched | Run it again | No |
 
 ## 4.7 Race conditions and their mitigations
 
@@ -158,6 +161,11 @@ a test that reproduces it.
 | R13 | Scheduler lease sweep and worker outcome write race on the same job at the exact expiry instant | Both try to close the attempt | Both are fenced on `status='RUNNING'`; exactly one `UPDATE` matches. Whichever wins is correct: if the worker wins, the job is done; if the scheduler wins, the worker discards its result. |
 | R14 | A worker reads a message the scheduler published but whose `QUEUED` commit has not landed (the retry sweep publishes a whole batch before committing) | The claim's predicate fails against the worker's snapshot (`RETRYING`) without waiting for the row lock; the message is acked as stale and the job sits `QUEUED` with no message until the queued-timeout sweep | The claim accepts `RETRYING` (as it accepts `PENDING`), still fenced by attempt number; it then waits on the sweep's lock and claims the committed `QUEUED` row. Found during M3 analysis (docs/06). |
 | R15 | A lease extension lands after `lease_expires_at` has passed but before any lease sweep ran | The extension revives a lease that had technically expired | Deliberate: the extension does not require `lease_expires_at > now()`. Nobody else holds the job and its worker is demonstrably alive, so a retry would be pointless. If the sweep locked the row first, the extension waits, re-checks, finds `RETRYING` and matches nothing. Either order leaves one owner. Found during M4 analysis (docs/06). |
+| R16 | A message arrives for a job that `queueforge purge` deleted (a backlog older than retention, a re-published copy, a reclaimed pending entry) | Worker errors on a missing row | The claim matches no row and reports `current_status = None`; the worker logs `job.missing` (warning) and acks. The claim inserts its attempt row only after its `UPDATE` matched, so nothing is re-created. Retention is at least one hour, far beyond every timer. Found during M5 analysis (docs/06). |
+| R17 | A client retries with an `Idempotency-Key` whose job was purged | A second job is created and runs | Accepted and documented: a key is remembered for as long as its job is retained (at least one hour, section 4.8). |
+| R18 | Purge deletes the key's winner between an idempotent insert's conflict and its re-read | The submit finds nothing to return | `insert_job` retries the insert-then-read up to three times; the retried insert succeeds because the key is free. If the delete is still uncommitted, the insert waits for it, then succeeds. |
+| R19 | Purge races a write to the same row (today none leaves a terminal status; DLQ replay will) | A replayed job deleted, or a child row inserted for a deleted job | Every other writer is fenced on a non-terminal status and inserts child rows only after its `UPDATE` matched. Purge selects batches `FOR UPDATE SKIP LOCKED` and its `DELETE` re-checks `status = ANY(terminal)` under the lock. |
+| R20 | Two purges run at once | Double work, or one waits on the other | `SKIP LOCKED` hands them disjoint batches; the counts add up. |
 
 ## 4.8 Idempotent submission
 
@@ -170,6 +178,9 @@ a test that reproduces it.
 - Same key, different fingerprint: `422 Unprocessable Entity`, error code
   `idempotency_key_reused`.
 - No key: a new job every time.
+- Retention: a key is remembered for as long as its job exists. `queueforge purge`
+  deletes terminal jobs older than its `--older-than` (at least one hour), after
+  which the key creates a new job (R17).
 - New job: `202 Accepted`.
 
 ## 4.9 Observability contract

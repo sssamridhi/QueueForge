@@ -25,7 +25,7 @@ from datetime import timedelta
 
 import structlog
 
-from queueforge import events
+from queueforge import events, healthcheck
 from queueforge.domain.retry import BackoffPolicy
 from queueforge.domain.scheduling import Sweep
 from queueforge.queue.protocol import Queue, QueueUnavailableError
@@ -65,6 +65,8 @@ class SchedulerConfig:
     max_batches: int = 10
     sweeps: Sequence[Sweep] = ALL_SWEEPS
     liveness: LivenessConfig = field(default_factory=LivenessConfig)
+    # Touched after every tick, whatever it found (docs/06 M5).
+    liveness_file: str | None = None
 
     @property
     def reclaim_consumer(self) -> str:
@@ -113,6 +115,7 @@ class Scheduler:
         )
         while not self.stop.is_set():
             self.tick()
+            healthcheck.touch(self.config.liveness_file)
             self.stop.wait(self.config.tick_seconds)
         self.log.info(events.SCHEDULER_STOPPED)
 

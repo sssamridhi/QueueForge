@@ -7,16 +7,33 @@ none of them commit. They return domain objects, never ORM rows.
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, Interval, Uuid, func, literal, select, tuple_, update
+from sqlalchemy import (
+    BigInteger,
+    Interval,
+    Row,
+    Uuid,
+    bindparam,
+    delete,
+    func,
+    insert,
+    literal,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import InstrumentedAttribute, Session
+from sqlalchemy.sql.expression import CTE, Select, TextualSelect
 
 from queueforge.domain.job import (
+    TERMINAL_STATUSES,
     AttemptOutcome,
     DeadLetter,
     Job,
@@ -60,7 +77,8 @@ class JobPage:
     next_position: KeysetPosition | None
 
 
-def to_job(row: JobRow) -> Job:
+def to_job(row: JobRow | Row[Any]) -> Job:
+    """From an ORM row or a Core row of ``jobs``: both name their fields after the columns."""
     return Job(
         id=row.id,
         job_type=row.job_type,
@@ -85,7 +103,7 @@ def to_job(row: JobRow) -> Job:
     )
 
 
-def to_attempt(row: JobAttemptRow) -> JobAttempt:
+def to_attempt(row: JobAttemptRow | Row[Any]) -> JobAttempt:
     return JobAttempt(
         id=row.id,
         job_id=row.job_id,
@@ -96,6 +114,67 @@ def to_attempt(row: JobAttemptRow) -> JobAttempt:
         started_at=row.started_at,
         finished_at=row.finished_at,
     )
+
+
+# --- The API's hot path -------------------------------------------------------------
+#
+# Every submit and every status poll runs these, so they are built once, as Core
+# statements with bound parameters. A statement object memoises its cache key, so
+# running it again costs only binding the values. Building one per call
+# (``.values(**row)``, ``RETURNING JobRow`` through the ORM) spent several
+# milliseconds of CPU per request on coercion, cache keys and ORM result handling.
+# ``INSERT ... ON CONFLICT`` is SQL text because SQLAlchemy cannot cache its
+# PostgreSQL ``insert()`` construct and compiled it on every submit (docs/06 M5).
+
+_jobs = JobRow.metadata.tables[JobRow.__tablename__]
+_attempts = JobAttemptRow.metadata.tables[JobAttemptRow.__tablename__]
+_INSERT_COLUMNS = (
+    "id",
+    "job_type",
+    "queue",
+    "status",
+    "payload",
+    "max_attempts",
+    "idempotency_key",
+    "request_fingerprint",
+)
+
+_INSERT_JOB = insert(_jobs).returning(*_jobs.c)
+
+
+def _insert_unless_key_exists() -> TextualSelect:
+    """``INSERT ... ON CONFLICT DO NOTHING RETURNING``, typed like the table."""
+    columns = ", ".join(_INSERT_COLUMNS)
+    values = ", ".join(f":{name}" for name in _INSERT_COLUMNS)
+    returning = ", ".join(column.name for column in _jobs.c)
+    return (
+        text(
+            f"INSERT INTO jobs ({columns}) VALUES ({values}) "
+            "ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING "
+            f"RETURNING {returning}"
+        )
+        .bindparams(*(bindparam(name, type_=_jobs.c[name].type) for name in _INSERT_COLUMNS))
+        .columns(*_jobs.c)
+    )
+
+
+_INSERT_JOB_UNLESS_KEY_EXISTS = _insert_unless_key_exists()
+_JOB_BY_ID = select(*_jobs.c).where(_jobs.c.id == bindparam("job_id"))
+_JOB_BY_KEY = select(*_jobs.c).where(_jobs.c.idempotency_key == bindparam("key"))
+_ATTEMPTS_OF_JOB = (
+    select(*_attempts.c)
+    .where(_attempts.c.job_id == bindparam("job_id"))
+    .order_by(_attempts.c.attempt_number)
+)
+_MARK_QUEUED = (
+    update(_jobs)
+    .where(
+        _jobs.c.id == bindparam("job_id"),
+        _jobs.c.status.in_(bindparam("from_statuses", expanding=True)),
+    )
+    .values(status=JobStatus.QUEUED)
+    .returning(*_jobs.c)
+)
 
 
 def _values(new: NewJob) -> dict[str, object]:
@@ -122,20 +201,10 @@ def insert_job(session: Session, new: NewJob) -> tuple[Job, bool]:
     read sees it. Returns ``(existing_job, False)``. See docs/06 M1, race R5.
     """
     if new.idempotency_key is None:
-        row = session.scalars(pg_insert(JobRow).values(**_values(new)).returning(JobRow)).one()
-        return to_job(row), True
+        return to_job(session.execute(_INSERT_JOB, _values(new)).one()), True
 
     for _ in range(_IDEMPOTENT_INSERT_TRIES):
-        statement = (
-            pg_insert(JobRow)
-            .values(**_values(new))
-            .on_conflict_do_nothing(
-                index_elements=[JobRow.idempotency_key],
-                index_where=JobRow.idempotency_key.is_not(None),
-            )
-            .returning(JobRow)
-        )
-        inserted = session.scalars(statement).one_or_none()
+        inserted = session.execute(_INSERT_JOB_UNLESS_KEY_EXISTS, _values(new)).one_or_none()
         if inserted is not None:
             return to_job(inserted), True
         existing = find_by_idempotency_key(session, new.idempotency_key)
@@ -147,22 +216,17 @@ def insert_job(session: Session, new: NewJob) -> tuple[Job, bool]:
 
 
 def find_by_idempotency_key(session: Session, key: str) -> Job | None:
-    row = session.scalars(select(JobRow).where(JobRow.idempotency_key == key)).one_or_none()
+    row = session.execute(_JOB_BY_KEY, {"key": key}).one_or_none()
     return to_job(row) if row is not None else None
 
 
 def get_job(session: Session, job_id: uuid.UUID) -> Job | None:
-    row = session.get(JobRow, job_id, populate_existing=True)
+    row = session.execute(_JOB_BY_ID, {"job_id": job_id}).one_or_none()
     return to_job(row) if row is not None else None
 
 
 def list_attempts(session: Session, job_id: uuid.UUID) -> list[JobAttempt]:
-    rows = session.scalars(
-        select(JobAttemptRow)
-        .where(JobAttemptRow.job_id == job_id)
-        .order_by(JobAttemptRow.attempt_number)
-    )
-    return [to_attempt(row) for row in rows]
+    return [to_attempt(row) for row in session.execute(_ATTEMPTS_OF_JOB, {"job_id": job_id})]
 
 
 def list_jobs(
@@ -230,12 +294,8 @@ def mark_queued(
     already have claimed or finished the job. The guard makes that a no-op.
     """
     _expect_transition(from_statuses, JobStatus.QUEUED)
-    row = session.scalars(
-        update(JobRow)
-        .where(JobRow.id == job_id, JobRow.status.in_(list(from_statuses)))
-        .values(status=JobStatus.QUEUED)
-        .returning(JobRow),
-        execution_options={"synchronize_session": False},
+    row = session.execute(
+        _MARK_QUEUED, {"job_id": job_id, "from_statuses": list(from_statuses)}
     ).one_or_none()
     return to_job(row) if row is not None else None
 
@@ -599,6 +659,108 @@ def expire_lease(
     if decision.status is JobStatus.DEAD_LETTERED:
         _insert_dead_letter(session, job, decision, error)
     return job
+
+
+# --- Retention (docs/06 M5) ---------------------------------------------------------
+
+
+def _terminal_only(statuses: Sequence[JobStatus]) -> list[JobStatus]:
+    chosen = list(statuses)
+    if not chosen or not set(chosen) <= TERMINAL_STATUSES:
+        raise ValueError(f"purge deletes terminal jobs only, got {sorted(s.value for s in chosen)}")
+    return chosen
+
+
+def _purgeable_jobs(statuses: Sequence[JobStatus], older_than: timedelta) -> tuple[Any, ...]:
+    return (
+        JobRow.status.in_(_terminal_only(statuses)),
+        JobRow.finished_at < func.now() - literal(older_than, Interval),
+    )
+
+
+def _locked_batch(query: Select[Any]) -> CTE:
+    """``WITH batch AS MATERIALIZED (query FOR UPDATE SKIP LOCKED)``, for a DELETE.
+
+    Not ``DELETE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)``: the
+    planner may run that subquery as the inner side of a nested-loop semi-join,
+    once per outer row, and each run skips the rows this statement has already
+    deleted, so ``LIMIT n`` applies per run and the "batch" becomes every eligible
+    row (found in M5 by the R20 test, docs/06). A materialized CTE runs once.
+    """
+    return query.with_for_update(skip_locked=True).cte("batch").prefix_with("MATERIALIZED")
+
+
+def purge_jobs(
+    session: Session, *, statuses: Sequence[JobStatus], older_than: timedelta, limit: int
+) -> Counter[JobStatus]:
+    """Delete up to ``limit`` terminal jobs in ``statuses`` that finished more than
+    ``older_than`` ago, oldest first. Their attempts and dead letters go with them
+    (``ON DELETE CASCADE``). Returns how many of each status were deleted.
+
+    The batch is selected ``FOR UPDATE SKIP LOCKED``: a row someone else holds is
+    left for the next run (R19), and concurrent purges take disjoint batches
+    (R20). The ``DELETE`` names the statuses again, like every status write.
+    """
+    batch = _locked_batch(
+        select(JobRow.id)
+        .where(*_purgeable_jobs(statuses, older_than))
+        .order_by(JobRow.finished_at)
+        .limit(limit)
+    )
+    deleted = session.scalars(
+        delete(JobRow)
+        .where(JobRow.id.in_(select(batch.c.id)), JobRow.status.in_(list(statuses)))
+        .returning(JobRow.status)
+    )
+    return Counter(deleted)
+
+
+def count_purgeable_jobs(
+    session: Session, *, statuses: Sequence[JobStatus], older_than: timedelta
+) -> Counter[JobStatus]:
+    rows = session.execute(
+        select(JobRow.status, func.count())
+        .where(*_purgeable_jobs(statuses, older_than))
+        .group_by(JobRow.status)
+    )
+    return Counter({status: int(count) for status, count in rows})
+
+
+def _purgeable_workers(older_than: timedelta) -> tuple[Any, ...]:
+    return (
+        WorkerRow.status == WorkerStatus.DEAD,
+        WorkerRow.last_heartbeat_at < func.now() - literal(older_than, Interval),
+    )
+
+
+def purge_dead_workers(session: Session, *, older_than: timedelta, limit: int) -> int:
+    """Delete up to ``limit`` dead worker rows silent for more than ``older_than``.
+
+    A worker that was only presumed dead and is still running finds its row
+    missing at its next heartbeat and registers again (M4). Jobs refer to
+    workers by ``locked_by`` text, not a foreign key, so nothing cascades.
+    """
+    batch = _locked_batch(
+        select(WorkerRow.id)
+        .where(*_purgeable_workers(older_than))
+        .order_by(WorkerRow.last_heartbeat_at)
+        .limit(limit)
+    )
+    deleted = session.scalars(
+        delete(WorkerRow)
+        .where(WorkerRow.id.in_(select(batch.c.id)), WorkerRow.status == WorkerStatus.DEAD)
+        .returning(WorkerRow.id)
+    )
+    return len(deleted.all())
+
+
+def count_purgeable_workers(session: Session, *, older_than: timedelta) -> int:
+    return int(
+        session.scalar(
+            select(func.count()).select_from(WorkerRow).where(*_purgeable_workers(older_than))
+        )
+        or 0
+    )
 
 
 # --- Scheduler sweeps (docs/06 M3) -----------------------------------------------

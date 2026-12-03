@@ -21,8 +21,9 @@ update them in the same change when behaviour diverges.
 ## Layering (enforced by import-linter)
 `domain` imports nothing from the project. `persistence`, `queue` → `domain`.
 `services` → `persistence`, `queue`, `domain`. `api`, `worker`, `scheduler` →
-everything below them. Siblings in a layer never import each other. Nothing
-imports `api`, `worker`, or `scheduler`.
+everything below them. `cli` (the `queueforge` command) → everything below it
+except `api`. Siblings in a layer never import each other. Only `cli` imports
+`worker` or `scheduler`; nothing imports `api` or `cli`.
 
 ## Tests
 - Integration tests use the `<db>_test` database and Redis DB 15, created on

@@ -11,6 +11,7 @@ from typing import Any
 import redis
 import structlog
 
+from queueforge import events
 from queueforge.queue.protocol import (
     GROUP,
     MAX_STREAM_LENGTH,
@@ -72,7 +73,7 @@ class RedisStreamsQueue:
                 # Streams and groups vanish when Redis restarts empty or is flushed.
                 if "NOGROUP" not in str(exc):
                     raise
-                log.warning("queue.groups_recreated", queues=list(queues))
+                log.warning(events.QUEUE_GROUPS_RECREATED, queues=list(queues))
                 self.ensure_groups(queues)
                 response = self._client.xreadgroup(GROUP, consumer, streams, count=1, block=block)
         except _UNAVAILABLE as exc:
@@ -169,7 +170,9 @@ class RedisStreamsQueue:
         except (KeyError, ValueError, TypeError):
             # A poison message can never be processed; acknowledging it keeps it
             # from sitting in the pending list forever.
-            log.error("queue.malformed_message", queue=queue, message_id=message_id, fields=fields)
+            log.error(
+                events.QUEUE_MALFORMED_MESSAGE, queue=queue, message_id=message_id, fields=fields
+            )
             # If this ack fails the entry stays pending, which is harmless: '>' never
             # hands it out again.
             with contextlib.suppress(*_UNAVAILABLE):

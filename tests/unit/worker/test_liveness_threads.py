@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -207,7 +209,7 @@ def test_a_missing_worker_row_is_registered_again(store: FakeStore) -> None:
         heartbeat.beat()
 
     assert calls == ["register"]
-    assert [e["event"] for e in logs] == ["worker.row_missing"]
+    assert [e["event"] for e in logs] == [events.WORKER_ROW_MISSING]
 
 
 def test_a_heartbeat_outage_is_logged_and_skipped(store: FakeStore) -> None:
@@ -220,6 +222,38 @@ def test_a_heartbeat_outage_is_logged_and_skipped(store: FakeStore) -> None:
         heartbeat.beat()
 
     assert [e["event"] for e in logs] == [events.DB_RETRY, events.WORKER_HEARTBEAT]
+
+
+def test_the_liveness_file_is_touched_after_every_beat_even_during_an_outage(
+    store: FakeStore,
+) -> None:
+    """docs/06 M5: the health check asks whether the thread runs, not whether the
+    database answers, so an outage must not stop the touches."""
+    store.workers["w-test"] = "alive"
+    store.heartbeat_outages = 3
+    touches: list[int] = []
+    heartbeat = HeartbeatThread(
+        store, "w-test", interval=TICK, log=log, on_beat=lambda: touches.append(store.heartbeats)
+    )
+
+    heartbeat.start()
+    wait_for(lambda: len(touches) >= 5)
+    heartbeat.stop()
+
+    assert store.heartbeats >= 2  # the outage ended and beats went through
+
+
+def test_the_worker_touches_its_liveness_file_at_start_and_on_every_beat(
+    queue: JournalQueue, store: FakeStore, registry: HandlerRegistry, tmp_path: Path
+) -> None:
+    alive = tmp_path / "alive"
+    worker = make_worker(queue, store, registry, liveness_file=str(alive))
+
+    assert worker.start()
+    assert alive.exists()  # at start, before the first beat
+    os.utime(alive, (time.time() - 100, time.time() - 100))
+    wait_for(lambda: time.time() - alive.stat().st_mtime < 50)
+    worker.shutdown()
 
 
 # --- the worker loop with liveness -------------------------------------------------------
@@ -300,7 +334,7 @@ def test_drain_keeps_a_consumer_that_still_has_pending_entries(
         worker.shutdown()
 
     assert [c.pending for c in queue.consumers("default") if c.name == "w-test"] == [1]
-    kept = [e for e in logs if e["event"] == "worker.consumer_kept"]
+    kept = [e for e in logs if e["event"] == events.WORKER_CONSUMER_KEPT]
     assert kept
     assert kept[0]["pending"] == 1
 
@@ -316,7 +350,7 @@ def test_drain_steps_survive_outages(
         worker.shutdown()
 
     assert journal[-2:] == ["draining", "deregister"]
-    assert "worker.consumer_remove_failed" in [e["event"] for e in logs]
+    assert events.WORKER_CONSUMER_REMOVE_FAILED in [e["event"] for e in logs]
 
 
 class StopDuringRead(JournalQueue):
@@ -392,7 +426,7 @@ def test_first_signal_drains_and_second_exits_at_once() -> None:
         handle(signal.SIGINT, None)
 
     assert exits == [1]
-    assert [e["event"] for e in logs] == ["worker.stop_requested", "worker.hard_exit"]
+    assert [e["event"] for e in logs] == [events.WORKER_STOP_REQUESTED, events.WORKER_HARD_EXIT]
 
 
 class BrokenConsumers(JournalQueue):

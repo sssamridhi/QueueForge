@@ -18,6 +18,7 @@ from types import FrameType
 
 import structlog
 
+from queueforge import events
 from queueforge.config import get_settings
 from queueforge.domain.retry import BackoffPolicy
 from queueforge.identity import make_process_id
@@ -37,7 +38,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     stop = threading.Event()
 
     def request_stop(signum: int, _frame: FrameType | None) -> None:
-        log.info("scheduler.stop_requested", signal=signal.Signals(signum).name)
+        log.info(events.SCHEDULER_STOP_REQUESTED, signal=signal.Signals(signum).name)
         stop.set()
 
     signal.signal(signal.SIGTERM, request_stop)
@@ -57,6 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scheduler_id=make_process_id(),
             tick_seconds=settings.scheduler_tick_seconds,
             batch_size=settings.scheduler_batch_size,
+            liveness_file=settings.liveness_file,
             liveness=LivenessConfig(
                 lease_seconds=settings.lease_seconds,
                 retry_policy=BackoffPolicy(

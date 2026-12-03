@@ -31,7 +31,7 @@ services:
 
   migrate:
     build: .
-    command: ["queueforge-migrate", "upgrade"]
+    command: ["queueforge", "migrate", "upgrade"]
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
       LOG_FORMAT: json
@@ -50,6 +50,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: INFO
       LOG_FORMAT: json
+      # uvicorn processes. One process uses at most one core (ADR 0008).
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
     ports:
       - "8000:8000"
     depends_on:
@@ -71,7 +73,7 @@ services:
   worker:
     build: .
     init: true
-    command: ["queueforge-worker"]
+    command: ["queueforge", "worker"]
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
       REDIS_URL: redis://redis:6379/0
@@ -85,6 +87,15 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # The heartbeat thread touches LIVENESS_FILE (set in the image) every beat,
+    # whether or not Postgres answers: "is the loop turning", not "are the
+    # dependencies up" (docs/06 M5).
+    healthcheck:
+      test: ["CMD", "python", "-m", "queueforge.healthcheck", "/tmp/queueforge.alive", "30"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     deploy:
       replicas: 2
     # Time to finish the job in hand after SIGTERM and drain (docs/03 section 3.9).
@@ -94,7 +105,7 @@ services:
   scheduler:
     build: .
     init: true
-    command: ["queueforge-scheduler"]
+    command: ["queueforge", "scheduler"]
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
       REDIS_URL: redis://redis:6379/0
@@ -106,11 +117,40 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # Touched after every tick, whatever the tick found (docs/06 M5).
+    healthcheck:
+      test: ["CMD", "python", "-m", "queueforge.healthcheck", "/tmp/queueforge.alive", "30"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     deploy:
       # Two replicas on purpose: the sweeps are written to be safe concurrently (R4),
       # and running two keeps that property exercised.
       replicas: 2
     stop_grace_period: 10s
+
+  # Load test (tests/load/submit_and_wait.js): `docker compose run --rm k6`.
+  # Only started when asked for by name or with `--profile load`.
+  k6:
+    image: grafana/k6:1.0.0
+    profiles: ["load"]
+    command: ["run", "/scripts/submit_and_wait.js"]
+    volumes:
+      - ./tests/load:/scripts:ro
+    environment:
+      BASE_URL: http://api:8000
+      RATE: ${RATE:-20}
+      DURATION: ${DURATION:-60s}
+      SUBMIT_P95_MS: ${SUBMIT_P95_MS:-500}
+      JOB_P95_MS: ${JOB_P95_MS:-2000}
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      scheduler:
+        condition: service_healthy
 
 volumes:
   pgdata:

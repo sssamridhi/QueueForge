@@ -46,7 +46,7 @@ from typing import Any
 
 import structlog
 
-from queueforge import events
+from queueforge import events, healthcheck
 from queueforge.domain.errors import NonRetryableError, describe_exception
 from queueforge.domain.idempotency import canonical_json
 from queueforge.domain.job import MAX_RESULT_BYTES, Job, JobStatus
@@ -85,6 +85,8 @@ class WorkerConfig:
     heartbeat_seconds: float = 5.0
     # Defaults to a third of the lease, so two extensions can fail before it lapses.
     lease_extend_seconds: float | None = None
+    # Touched at start and after every heartbeat, outage or not (docs/06 M5).
+    liveness_file: str | None = None
 
     @property
     def extend_every(self) -> float:
@@ -149,7 +151,9 @@ class Worker:
             except (StoreUnavailableError, QueueUnavailableError) as exc:
                 failures += 1
                 delay = self._backoff.delay(failures)
-                self.log.warning("worker.start_retry", error=str(exc), retry_in_s=round(delay, 2))
+                self.log.warning(
+                    events.WORKER_START_RETRY, error=str(exc), retry_in_s=round(delay, 2)
+                )
                 self.stop.wait(delay)
                 continue
             if self._heartbeat is None:  # start() may run twice; one heartbeat per worker
@@ -159,8 +163,10 @@ class Worker:
                     interval=self.config.heartbeat_seconds,
                     log=self.log,
                     on_missing=self._register,
+                    on_beat=self._touch_liveness,
                 )
                 self._heartbeat.start()
+            self._touch_liveness()
             self.log.info(
                 events.WORKER_STARTED, queues=self.config.queues, handlers=self.registry.names()
             )
@@ -174,6 +180,9 @@ class Worker:
             pid=os.getpid(),
             queues=self.config.queues,
         )
+
+    def _touch_liveness(self) -> None:
+        healthcheck.touch(self.config.liveness_file)
 
     def run(self) -> None:
         """Process messages until ``stop`` is set, then deregister."""
@@ -197,14 +206,14 @@ class Worker:
             self.store.mark_worker_draining(self.config.worker_id)
             self.log.info(events.WORKER_DRAINING)
         except StoreUnavailableError as exc:
-            self.log.warning("worker.drain_mark_failed", error=str(exc))
+            self.log.warning(events.WORKER_DRAIN_MARK_FAILED, error=str(exc))
         try:
             self._remove_consumer()
         finally:  # an unexpected Redis error must not leave the row claiming we are alive
             try:
                 self.store.mark_worker_stopped(self.config.worker_id)
             except StoreUnavailableError as exc:
-                self.log.warning("worker.deregister_failed", error=str(exc))
+                self.log.warning(events.WORKER_DEREGISTER_FAILED, error=str(exc))
         self.log.info(events.WORKER_STOPPED)
 
     def _remove_consumer(self) -> None:
@@ -217,11 +226,13 @@ class Worker:
                 if not mine:
                     continue
                 if mine[0].pending:
-                    self.log.warning("worker.consumer_kept", queue=queue, pending=mine[0].pending)
+                    self.log.warning(
+                        events.WORKER_CONSUMER_KEPT, queue=queue, pending=mine[0].pending
+                    )
                     continue
                 self.queue.delete_consumer(queue, me)
             except QueueUnavailableError as exc:
-                self.log.warning("worker.consumer_remove_failed", queue=queue, error=str(exc))
+                self.log.warning(events.WORKER_CONSUMER_REMOVE_FAILED, queue=queue, error=str(exc))
 
     # --- one iteration -------------------------------------------------------------
 
@@ -262,7 +273,7 @@ class Worker:
     def _process(self, message: Message) -> None:
         claim = self._claim(message)
         if claim is None:
-            self.log.warning("job.claim_abandoned", message_id=message.message_id)
+            self.log.warning(events.JOB_CLAIM_ABANDONED, message_id=message.message_id)
             return  # stopping while the database is down: leave it pending for reclaim
         if claim.job is None:
             self._log_rejection(message, claim)
@@ -319,8 +330,9 @@ class Worker:
 
     def _log_rejection(self, message: Message, claim: ClaimResult) -> None:
         if claim.current_status is None:
-            # The API commits before publishing, so this should be impossible.
-            self.log.error(events.JOB_MISSING, message_id=message.message_id)
+            # The API commits before publishing, so the row was there once: `queueforge
+            # purge` deleted it after the job finished, and this is a late copy (R16).
+            self.log.warning(events.JOB_MISSING, message_id=message.message_id)
         elif (
             claim.current_status is JobStatus.RUNNING and claim.current_attempts == message.attempt
         ):

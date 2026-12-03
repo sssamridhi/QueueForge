@@ -317,14 +317,13 @@ def test_stale_delivery_is_acked_without_running_the_handler(
     assert logs[0]["current_status"] == status.value
 
 
-def test_message_for_a_missing_job_is_logged_loudly_and_acked(
-    worker: Worker, queue: JournalQueue
-) -> None:
+def test_message_for_a_purged_job_is_logged_and_acked(worker: Worker, queue: JournalQueue) -> None:
+    """R16: `queueforge purge` deleted the job; a late copy of its message arrives."""
     queue.publish("default", uuid.uuid4(), 1)
     with capture_logs() as logs:
         worker.run_once()
     assert names(logs) == [events.JOB_MISSING]
-    assert logs[0]["log_level"] == "error"
+    assert logs[0]["log_level"] == "warning"
     assert queue.pending("default") == {}
 
 
@@ -463,7 +462,11 @@ def test_start_retries_until_the_database_is_reachable(worker: Worker, store: Fa
     store.register_outages = 2
     with capture_logs() as logs:
         assert worker.start() is True
-    assert names(logs) == ["worker.start_retry", "worker.start_retry", events.WORKER_STARTED]
+    assert names(logs) == [
+        events.WORKER_START_RETRY,
+        events.WORKER_START_RETRY,
+        events.WORKER_STARTED,
+    ]
 
 
 def test_start_gives_up_when_stopped(worker: Worker, store: FakeStore) -> None:

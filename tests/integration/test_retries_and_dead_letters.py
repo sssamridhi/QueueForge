@@ -166,7 +166,7 @@ def test_the_retry_sweep_waits_for_scheduled_at(
     assert (result.found, result.published, result.requeued) == (2, 2, 2)
     assert stream_length(clean_redis) == 2
     with clean_db.connect() as conn:
-        statuses = dict(conn.execute(text("SELECT id, status::text FROM jobs")).tuples().all())
+        statuses = dict(conn.execute(text("SELECT id, status::text FROM jobs")).all())
     assert {statuses[i] for i in later} == {"RETRYING"}
     assert {statuses[i] for i in due} == {"QUEUED"}
 

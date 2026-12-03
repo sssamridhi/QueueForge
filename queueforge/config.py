@@ -79,6 +79,13 @@ class Settings(BaseSettings):
         description="Comma-separated modules imported at worker start to register handlers.",
     )
 
+    # --- Health checks (docs/06 M5) ------------------------------------------------
+    liveness_file: str | None = Field(
+        default=None,
+        description="Touched after every worker heartbeat and scheduler tick, for "
+        "`python -m queueforge.healthcheck`. Unset: no file.",
+    )
+
     @field_validator("database_url")
     @classmethod
     def _force_psycopg_driver(cls, value: str) -> str:

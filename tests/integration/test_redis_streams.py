@@ -11,6 +11,7 @@ import pytest
 import redis
 from structlog.testing import capture_logs
 
+from queueforge import events
 from queueforge.queue.protocol import GROUP, stream_key
 from queueforge.queue.redis_streams import RedisStreamsQueue
 
@@ -104,7 +105,7 @@ def test_groups_are_recreated_after_redis_loses_them(
         (message,) = rq.read(["default"], "c1", 100)
 
     assert message.job_id == job_id  # groups start at id 0, so nothing is skipped
-    assert [entry["event"] for entry in logs] == ["queue.groups_recreated"]
+    assert [entry["event"] for entry in logs] == [events.QUEUE_GROUPS_RECREATED]
 
 
 def test_malformed_messages_are_acked_and_skipped(
@@ -119,7 +120,7 @@ def test_malformed_messages_are_acked_and_skipped(
         for _ in range(3):
             assert rq.read(["default"], "c1", 100) == []
 
-    assert [entry["event"] for entry in logs] == ["queue.malformed_message"] * 3
+    assert [entry["event"] for entry in logs] == [events.QUEUE_MALFORMED_MESSAGE] * 3
     assert pending(clean_redis) == 0
 
 

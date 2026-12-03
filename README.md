@@ -18,7 +18,7 @@ PyTest, k6, GitHub Actions.
 | M2 Redis Streams queue and worker | done |
 | M3 retries, backoff, dead-letter queue, scheduler | done |
 | M4 heartbeats, leases, lost-job recovery, graceful shutdown | done |
-| M5 hardening, k6 load tests, docs | next |
+| M5 hardening, k6 load tests, docs, `queueforge` CLI, retention | done |
 
 ## Quick start
 
@@ -26,8 +26,13 @@ Prerequisites: Docker with Compose v2. On Windows, Docker Desktop needs the
 WSL 2 backend (`wsl --install` from an elevated PowerShell, then reboot).
 
 ```bash
+git clone https://github.com/sssamridhi/QueueForge.git
+cd QueueForge
 docker compose up -d --build --wait
 ```
+
+That builds one image and starts Postgres, Redis, a one-shot migration, the API,
+two workers and two schedulers, and waits until every health check passes.
 
 ```bash
 curl -s http://localhost:8000/health
@@ -38,6 +43,28 @@ The response reports each dependency separately. Postgres down means `down`
 (HTTP 200) because jobs are still accepted and enqueued once Redis returns.
 
 Interactive API docs: <http://localhost:8000/docs>.
+
+### Run the load test
+
+```bash
+docker compose run --rm k6
+```
+
+[k6](https://k6.io) submits 20 jobs per second for 60 seconds, follows every job
+until it finishes, and prints a summary. The run passes when every job
+`SUCCEEDED` (`job_succeeded` 100%), no submission was dropped, and two 95th
+percentiles are under their limits: `POST /jobs` latency (`submit_duration`,
+500 ms), and the time from a job being saved to it finishing (`job_latency`,
+2 s, by the database clock). CI runs this exact command on every push. Change the
+load with `-e`:
+
+```bash
+docker compose run --rm -e RATE=50 -e DURATION=2m k6
+```
+
+How to read the summary, and the other options: [runbook](docs/runbook.md#load-testing),
+[configuration](docs/configuration.md#load-test-k6). Numbers measured on this
+project are in [docs/06](docs/06-implementation-notes.md) under M5.
 
 ## Using the API
 
@@ -88,7 +115,9 @@ Application errors share one shape:
 
 `docker compose up` starts two worker replicas. A handler is a plain function
 registered under a job type; it receives the payload and a context with the
-job id, attempt number and a logger, and returns a JSON-serialisable result:
+job id, attempt number and a logger, and returns a JSON-serialisable result.
+The [handler guide](docs/handlers.md) covers errors, idempotency, long jobs,
+testing, and shipping handlers in the image.
 
 ```python
 from queueforge.worker.registry import job_handler
@@ -172,6 +201,31 @@ python scripts/chaos.py --jobs 2000
 Add `--services worker,scheduler,api` to kill schedulers and the API as well;
 one container is down at a time.
 
+## Operations
+
+The [runbook](docs/runbook.md) covers what healthy looks like, what each status
+means, working the dead-letter queue, Redis and Postgres outages, scaling, and
+retention. In short:
+
+- Every process logs JSON lines with an `event` field (names in
+  `queueforge/events.py`). Workers and schedulers have Compose health checks.
+- `queueforge purge --older-than 30d` deletes finished jobs and dead worker rows
+  older than that; run it from cron. Dead-lettered jobs are kept unless you add
+  `--include-dead-letters`.
+
+## The `queueforge` command
+
+One command runs every process; the image's default command runs the API.
+
+```
+queueforge worker [--queues a,b]      claim and run jobs until SIGTERM, then drain
+queueforge scheduler                  retries, sweeps, lease expiry, reclaim
+queueforge migrate [upgrade|current]  database migrations
+queueforge purge --older-than 30d     retention (see the runbook)
+```
+
+`queueforge COMMAND --help` lists each one's options.
+
 ## Local development
 
 ```bash
@@ -185,7 +239,7 @@ python -m venv .venv
 Apply migrations to the Compose database, then run the API against it:
 
 ```bash
-docker compose up -d postgres redis && .venv/Scripts/queueforge-migrate upgrade
+docker compose up -d postgres redis && .venv/Scripts/queueforge migrate
 ```
 
 ```bash
@@ -193,11 +247,11 @@ docker compose up -d postgres redis && .venv/Scripts/queueforge-migrate upgrade
 ```
 
 ```bash
-.venv/Scripts/queueforge-worker --queues default
+.venv/Scripts/queueforge worker --queues default
 ```
 
 ```bash
-.venv/Scripts/queueforge-scheduler
+.venv/Scripts/queueforge scheduler
 ```
 
 Checks, exactly as CI runs them:
@@ -216,10 +270,21 @@ Run only the unit tests with `pytest -m "not integration"`.
 
 ## Configuration
 
-Every setting is an environment variable with a working default; `.env.example`
-lists them all with explanations. Copy it to `.env` to override locally.
+Every setting is an environment variable with a working default. The
+[configuration reference](docs/configuration.md) lists them all with what they
+do and which process reads them; `.env.example` has the same list, ready to copy
+to `.env`.
 
-## Design documents
+## Documentation
+
+Guides:
+
+- [Writing job handlers](docs/handlers.md)
+- [Operations runbook](docs/runbook.md)
+- [Configuration reference](docs/configuration.md)
+- [Architecture decision records](docs/adr/README.md): the ten decisions the design rests on, one page each
+
+Design documents, the design of record:
 
 1. [Architecture](docs/01-architecture.md): components, principles, package layout, request and execution flows.
 2. [Database model](docs/02-database-model.md): tables, constraints, indexes, state machine, invariants.

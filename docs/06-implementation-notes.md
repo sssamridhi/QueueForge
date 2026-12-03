@@ -664,3 +664,262 @@ M5 in M3).
 | Rows 4, 13 | `test_a_killed_worker_s_job_is_recovered_by_another`: a real `queueforge-worker` process with a 5 s lease is killed mid-`sleep`; the job ends `SUCCEEDED` on attempt 2 in another worker with attempt rows `lost`, `succeeded` (about 13 s). |
 | Tick order | Unit: lease expiry before the sweeps and dead workers after; an outage at lease expiry skips the tick; a Redis outage defers only reclaim and pruning; pruning on the first tick and every N. |
 | Done-when | `scripts/chaos.py` on Compose, `LEASE_SECONDS=10`, 2000 `sleep(0.05)` jobs, `max_attempts=10`. Run 1 (2 workers, first script): 51 kills in 655 s, 2000/2000 `SUCCEEDED`, each with exactly one `succeeded` attempt, 7 lost attempts recovered. Run 2 (4 workers, fixed cadence): 350 kills, one per 2.2 s, 2000/2000 exactly once, 49 lost attempts recovered. Run 3 (`--services worker,scheduler,api`: 4 workers, 2 schedulers and the API, at most one down at a time): 43 kills (27 worker, 8 scheduler, 8 API), one per 5.0 s, limited by Docker Desktop restarting a container in about 5 s; 2000/2000 exactly once in 214 s, 9 lost attempts recovered. An earlier identical run: 38 kills, 2000/2000 exactly once, 14 lost attempts. Redis is not killed: with AOF `everysec` a kill can drop up to a second of stream entries, whose jobs come back only through the 10-minute queued-timeout sweep. That path is covered by M3's `test_jobs_stranded_by_a_redis_flush_are_recovered` (row 10) and the row 9 outage tests. CI runs run 3's configuration with 500 jobs, then stops the workers and requires exit code 0 from each. After all the runs, each of the ~200 consumers left behind by killed workers and schedulers had 0 pending entries: everything a killed process held was reclaimed. The prune sweep removes them once idle for 24 h. Locally, `docker compose stop worker` during a 3 s job finished it (`SUCCEEDED`, attempt 1), and both workers logged `worker.draining` then `worker.stopped`, removed their consumers and exited 0. |
+
+---
+
+## M5: Hardening, load testing, documentation, release
+
+### Race analysis (before implementation)
+
+Most of M5 is packaging, load testing and documentation. Two pieces touch
+shared state: `queueforge purge`, which deletes rows other processes may still
+be looking at, and the liveness file behind the worker and scheduler health
+checks. Purge is the first code that makes a job row disappear, so it gets
+the full treatment. The new races are R16 to R20 in docs/04 section 4.7 and
+crash-matrix row 16.
+
+**What purge deletes.** In batches, each batch its own transaction:
+
+```sql
+DELETE FROM jobs
+ WHERE id IN (SELECT id FROM jobs
+               WHERE status = ANY(:terminal) AND finished_at < now() - :age
+               ORDER BY finished_at
+               LIMIT :batch
+               FOR UPDATE SKIP LOCKED)
+   AND status = ANY(:terminal)
+RETURNING status
+```
+
+`:terminal` is `SUCCEEDED` and `FAILED`, plus `DEAD_LETTERED` only with
+`--include-dead-letters`. A dead-lettered job is the operator's to-do list and is
+never purged by default. `job_attempts` and `dead_letters` rows go with their
+job (`ON DELETE CASCADE`). Dead `workers` rows are purged by the same command,
+`WHERE status = 'dead' AND last_heartbeat_at < now() - :age`. The age is
+compared in SQL with `now()`, like every other deadline (R9). A new partial
+index on `finished_at` (migration 0002) keeps each batch from scanning the
+whole table.
+
+`--older-than` is required and must be at least one hour. Every timer in the
+system is far shorter (lease 60 s, pending grace 10 s, queued timeout 10 min,
+backoff cap 5 min). So a job older than the floor has normally had its last
+message acked long ago and its last client retry given up.
+
+**R16: a message arrives for a purged job.** A message can outlive its job
+even with the floor in place:
+
+- a copy re-published by the queued-timeout sweep while the original sat in a
+  backlog (R10);
+- a reclaimed pending entry;
+- a stream backlog older than the retention period.
+
+The claim's CAS `UPDATE` matches no row. `claim` already reports that as
+`current_status = None`, and the worker already acks it, but it logs
+`job.missing` at error level with a comment calling it impossible. With purge it
+is possible and harmless: demote it to a warning and say why. Nothing else is
+written: the claim inserts the attempt row only after its `UPDATE` matched, so
+no foreign-key violation is possible. Test: purge a finished job, deliver its
+old message to a worker; the message is acked, `job.missing` is logged, and no
+row is re-created.
+
+**R17: a client retries with an `Idempotency-Key` whose job was purged.** The
+key is free again, so the retry creates a second job, which then runs. Not
+preventable without keeping keys forever (a tombstone table was considered and
+rejected: it is a second retention problem). Documented instead: an
+idempotency key is remembered for as long as its job is retained, which is at
+least an hour. Test: after a purge the same key and body return `202` with a
+new job id.
+
+**R18: purge deletes the winner between an idempotent insert's conflict and its
+re-read.** M1 anticipated this (docs/06 M1, first table): `insert_job` retries
+the insert-then-read up to three times, and the retried insert succeeds because
+the key is free. Purge makes it reachable for the first time, so it gets a
+deterministic test: the first re-read is intercepted, the job is purged and
+committed from another connection, and the submit returns `created=True` with a
+new id. The wider window is also tested: the purge's `DELETE` is uncommitted
+while the insert runs. The insert waits on the conflicting transaction
+(speculative insertion), then succeeds once the delete commits.
+
+**R19: purge races a write to the same row.** Today no write takes a job out of
+a terminal status. Every writer that can still touch a terminal row is fenced on
+a non-terminal status, so it matches nothing whether or not the row exists:
+
+- the claim (`PENDING`/`QUEUED`/`RETRYING`);
+- the outcome write, the lease extension and the lease sweep (`RUNNING`);
+- the pending, retry and queued sweeps (their own statuses).
+
+Writes that insert child rows (attempts, dead letters) happen only after such an
+`UPDATE` matched, in the same transaction. The one future writer is DLQ replay
+(docs/04 section 4.5), which will move `DEAD_LETTERED` back to `QUEUED`. For it,
+and for any lock holder, the batch select uses `FOR UPDATE SKIP LOCKED`, so a
+row someone else holds is left for the next run. The outer `DELETE`
+re-evaluates `status = ANY(:terminal)` after taking the lock. Under `READ
+COMMITTED` a row whose status changed in between is not deleted. Test: hold a
+terminal row in another transaction and move it to `QUEUED`. Purge skips it
+while the lock is held and leaves it alone after the commit.
+
+**R20: two purges run at once** (two cron hosts, or an operator next to a cron
+job). `SKIP LOCKED` hands disjoint batches to each; neither waits for the other.
+The deleted counts add up to the number of eligible rows. Test: two threads
+purge the same 300 old jobs in batches of 25; they report 300 together and
+nothing eligible is left.
+
+**Purging a dead worker row that is not really dead.** A worker the dead-worker
+sweep gave up on, perhaps after a long VM pause, may still be running. Its next
+heartbeat finds no row, gets `"missing"` and re-registers (M4). The floor means
+it had been silent for at least an hour first. Jobs refer to workers only
+through `locked_by` text, not a foreign key, so deleting a worker row never
+cascades or blocks on jobs. Test: purge an old dead row, then heartbeat as that
+worker; it re-registers.
+
+**Crash matrix row 16: purge dies mid-run.** Every batch commits on its own, so
+a killed purge leaves some old rows behind, and the next run continues. No row
+is ever half-deleted: the cascade is part of the same statement. Batches also
+keep lock time and WAL bursts bounded. A single `DELETE` of millions of rows
+would hold row locks on all of them for the whole statement.
+
+### Non-distributed design decisions
+
+**CLI layering.** `queueforge worker|scheduler|migrate|purge` needs one module
+that imports the worker and scheduler entry points. `queueforge.cli` becomes a
+new top layer in the import-linter layers contract. It imports `worker`,
+`scheduler`, `persistence.migrate` and `services`, and nothing imports it. A
+forbidden contract stops it importing `api`, because the API is served by
+uvicorn from its import string. The CLAUDE.md layering line changes in the same
+commit. The old `queueforge-worker` style scripts stay as aliases.
+
+**Health checks for processes without a port.** Workers and schedulers serve no
+HTTP, so they prove liveness by touching a file (`LIVENESS_FILE`, unset by
+default, set in the image). The worker's heartbeat thread touches it after every
+beat, whether or not the database answered. The scheduler touches it after every
+tick, whatever the tick found. `python -m queueforge.healthcheck FILE MAX_AGE`
+fails when the file is older than `MAX_AGE`. It imports nothing else, so it costs
+a bare interpreter start rather than the whole application.
+
+The check answers "is the process's loop still turning", not "can it reach its
+dependencies". When Postgres goes away, every worker would otherwise turn
+unhealthy at once, and an orchestrator that restarts unhealthy containers would
+churn them all while the database is the problem. Dependency reachability is
+already visible: the API's `/health` reports it, and the dead-worker sweep tracks
+heartbeats.
+
+The age check compares the file's mtime with the same container's clock, so the
+R9 rule (never compare an application clock with a stored timestamp) does not
+apply: one kernel clock writes and reads it.
+
+### Findings during implementation
+
+**The purge batch was not a batch.** The statement in the race analysis above,
+`DELETE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)`, deleted
+every eligible row in one go. `test_concurrent_purges_take_disjoint_batches`
+caught it: one of two purges took all 300 rows in its first "batch of 25".
+`EXPLAIN ANALYZE` showed why. The planner turned `IN` into a nested-loop semi-join
+and ran the subquery once per outer row (`loops=300`), so `LIMIT` bounded each
+re-run, not the batch. One transaction held all 300 row locks, which is exactly
+what batching is there to prevent. Purge now locks its batch in a CTE that
+Postgres evaluates once:
+
+```sql
+WITH batch AS MATERIALIZED (SELECT id FROM jobs WHERE ... ORDER BY finished_at
+                             LIMIT :batch FOR UPDATE SKIP LOCKED)
+DELETE FROM jobs WHERE id IN (SELECT id FROM batch) AND status = ANY(:terminal)
+RETURNING status
+```
+
+On 40,000 eligible rows the plan scans `jobs_finished_idx`, locks 25 rows and
+deletes 25 by primary key. `test_one_batch_deletes_at_most_its_limit` pins the
+behaviour, and the dead-worker purge uses the same CTE. The scheduler's sweeps were
+never exposed: their `FOR UPDATE SKIP LOCKED LIMIT` is a top-level `SELECT`, and
+they act on the ids it returns.
+
+**Thirteen log calls spelled their event name as a literal.** This broke the
+CLAUDE.md rule; the strings were in the worker, the scheduler and the Redis
+adapter (`queue.malformed_message`, `worker.hard_exit` and others). They are
+constants in `queueforge/events.py` now. `test_no_log_call_spells_its_event_name_as_a_literal`
+walks every module's syntax tree and fails on a log call whose first argument is
+a string literal, so the rule stays enforced.
+
+**Every status poll and submit cost more CPU than it should have.** The first k6
+run, at 20 jobs/s polling every 100 ms, failed. Every job succeeded, but:
+
+- the p95 submit took 17 s;
+- 231 iterations were dropped;
+- the one API process was CPU-bound (ADR 0008).
+
+From the container's cgroup counters, a `POST /jobs` cost about 28 ms of CPU and a
+`GET /jobs/{id}` about 14 ms, and each job cost one POST plus several GETs. A
+profile of the request path found three causes:
+
+- The repository built each statement per call. `.values(**row)` coerced every
+  value, the statement's cache key was derived again, and `RETURNING JobRow` went
+  through the ORM's DML machinery.
+- SQLAlchemy 2.0 cannot cache its PostgreSQL `insert()` construct: it has no
+  cache key. The idempotent `INSERT ... ON CONFLICT` was therefore compiled on
+  every keyed submit, about 1.2 ms each time.
+- FastAPI ran each trivial `def` dependency, a read of `app.state`, as a
+  thread-pool handoff.
+
+The fixes:
+
+- **Pre-built statements.** The submit and poll statements (insert, keyed insert,
+  mark queued, job by id or key, attempts of a job) are now built once as Core
+  statements with bound parameters. The keyed insert is SQL text with typed binds
+  and typed result columns. The SQL sent is the same, and `mark_queued` still
+  names its expected statuses in its `WHERE` clause, so no race changes.
+- **Async accessors.** The accessor dependencies are `async def`. `get_session`
+  stays `def`, because closing a session can do I/O.
+- **Lighter k6 polling.** The test polls every 500 ms. It measures `job_latency`
+  from the job's `created_at` and `finished_at`, both written by the database, so
+  a slower poll loses no precision.
+- **Two API processes.** Compose runs two uvicorn processes (`WEB_CONCURRENCY`,
+  ADR 0008).
+
+An A/B in one process, alternating the two repository versions for 6 rounds of
+200 calls on the same machine, measured the change:
+
+| Call | HEAD | Working tree | Saved |
+|---|---|---|---|
+| Submit (insert, publish, mark queued) | 14.6 ms CPU | 10.1 ms | 31% |
+| Poll (job and its attempts) | 5.7 ms | 4.7 ms | 17% |
+
+**uvicorn's supervisor killed busy API processes.** With more than one
+process, uvicorn pings each child and kills one that does not answer within 5 s
+(its default). On a saturated host it killed two children:
+
+- one still importing the app, 5.6 s after it was spawned;
+- one under load, whose in-flight requests failed (`RemoteDisconnected` in the
+  client).
+
+The image now passes `--timeout-worker-healthcheck 30`. A killed API process
+loses no work: a submit either committed its `PENDING` row, which the scheduler
+publishes, or did not, and a client retry with the same `Idempotency-Key` is
+safe. But the client sees a reset, so the kill should be reserved for a process
+that is really stuck.
+
+**This machine could not produce trustworthy load numbers.** Through M5 the
+development VM (4 CPUs, 3.7 GB) was shared with unrelated CPU-heavy containers,
+using between 1.6 and 3.7 of its CPUs, and Docker Desktop once stopped answering
+until memory was freed. A k6 run with the neighbour at 3.7 CPUs failed with a
+*fastest* submit of 183 ms. CPU time per request (the A/B above) is far less
+sensitive to that than latency is. Latency and throughput come from CI instead,
+which runs the README's command unchanged, `docker compose run --rm k6`, on a
+clean runner on every push.
+
+### Verification
+
+| Race, row or claim | Test |
+|---|---|
+| R16 | `test_a_late_message_for_a_purged_job_is_acked_and_recreates_nothing`: the worker logs `job.missing` and acks the message (nothing pending), and no job or attempt row reappears. Unit: the worker loop logs it as a warning. |
+| R17 | `test_an_idempotency_key_is_free_again_once_its_job_is_purged`: the same key and body return `202` with a new id. |
+| R18 | Narrow window: `test_a_purge_between_the_key_conflict_and_the_re_read_creates_a_new_job` (the first re-read is intercepted while another connection purges and commits). Wide window: `test_a_submit_waits_for_an_uncommitted_purge_then_creates_a_new_job` (the insert is seen waiting on a lock until the delete commits). |
+| R19 | `test_purge_skips_a_row_someone_holds_and_rechecks_its_status` (a held row moved to `QUEUED` is skipped, then left alone after commit); `test_a_row_held_only_by_a_lock_is_purged_by_the_next_run`. |
+| R20 | `test_concurrent_purges_take_disjoint_batches` (two threads, 300 rows, batches of 25: the counts add to 300 and nothing eligible is left); `test_one_batch_deletes_at_most_its_limit` (the regression above). |
+| Row 16 | `test_a_purge_stopped_between_batches_leaves_only_whole_jobs`: stopped after two batches of 10, the 5 jobs left still have their 5 attempt rows, and the next run deletes them. |
+| Purge scope | `test_old_succeeded_and_failed_jobs_go_with_their_history`, `test_dead_lettered_jobs_are_purged_only_when_asked`, `test_a_dry_run_counts_and_deletes_nothing`, `test_purge_works_through_every_batch_oldest_first`, `test_purge_refuses_statuses_that_are_not_terminal`. Unit: the one-hour floor is enforced by the service, not only by the CLI. |
+| Dead worker rows | `test_old_dead_workers_are_purged_and_a_still_running_one_registers_again`. |
+| CLI | `test_queueforge_purge_end_to_end` runs `queueforge purge --dry-run`, then the purge, through `cli.main` against the test database and checks the printed summaries. Unit: usage, `--version`, unknown commands, argument errors before any database access, ages. CI: `queueforge purge --older-than 1h --dry-run` runs in the image. |
+| Health checks | Unit: the heartbeat thread touches the file after every beat, including during an outage; the worker touches it at start; the scheduler after every tick, including when the database is down; `python -m queueforge.healthcheck` exits 0, 1 or 2. Compose: every worker and scheduler reports healthy through it. |
+| Event names | `test_no_log_call_spells_its_event_name_as_a_literal`, `test_event_names_are_unique_and_namespaced`. |
+| Settings documented | `test_every_setting_is_documented`: every `Settings` field appears in `.env.example` and in docs/configuration.md. |
+| Image | Multi-stage, 319 MB, runs as uid 10001 with code it cannot write; `queueforge migrate current` reports `0002 (head)` on the Compose database. |
+| Load | CI step "k6 load test, exactly as the README runs it". |

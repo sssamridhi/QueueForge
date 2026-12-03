@@ -128,7 +128,7 @@ def reclaim_idle(
                 reclaimed += 1
             if page.deleted_ids:
                 # Trimmed by MAXLEN while pending: the queued-timeout sweep recovers them.
-                log.warning("queue.pending_trimmed", queue=name, count=len(page.deleted_ids))
+                log.warning(events.QUEUE_PENDING_TRIMMED, queue=name, count=len(page.deleted_ids))
                 deleted += len(page.deleted_ids)
             start = page.next_start
             if start == "0-0":

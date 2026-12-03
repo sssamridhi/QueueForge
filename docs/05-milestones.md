@@ -159,7 +159,10 @@ test that kills a random worker every 2 s during a 2 000-job run.
   for worker and scheduler.
 - k6 scripts in `tests/load`: submit N jobs at a target rate, then poll until all
   are terminal; assert `SUCCEEDED == N`, report submit p95 and end-to-end p95.
-- CI job that runs the k6 smoke test against Compose.
+  (As built, the latency threshold is on `job_latency`, measured by the database
+  clock; the client's end-to-end time is reported too. docs/06 M5.)
+- CI job that runs the k6 test against Compose (as built: the README's command,
+  unchanged).
 - README: quick start, handler authoring guide, configuration reference, operations
   runbook (what each status means, how to read the DLQ, what to do when Redis is
   down). Architecture decision records distilled from `docs/`.

@@ -167,3 +167,73 @@ def make_retry_due(engine: Engine, job_id: uuid.UUID) -> None:
             {"id": job_id},
         ).rowcount
     assert updated == 1
+
+
+_OUTCOME_FOR = {"SUCCEEDED": "succeeded", "FAILED": "failed", "DEAD_LETTERED": "failed"}
+
+
+def insert_finished_jobs(
+    engine: Engine, count: int, *, status: JobStatus, finished_ago_seconds: float
+) -> list[uuid.UUID]:
+    """Insert terminal jobs that finished ``finished_ago_seconds`` ago, each with one
+    attempt row and, for ``DEAD_LETTERED``, a dead-letter row: what retention sees."""
+    assert status.is_terminal
+    with engine.begin() as conn:
+        rows = conn.execute(
+            text(
+                """
+                WITH new AS (
+                    INSERT INTO jobs (id, job_type, queue, status, payload, attempts,
+                                      max_attempts, created_at, updated_at, started_at,
+                                      finished_at)
+                    SELECT gen_random_uuid(), 'echo', 'default', CAST(:status AS job_status),
+                           jsonb_build_object('n', n), 1, 1,
+                           now() - make_interval(secs => :age + 1),
+                           now() - make_interval(secs => :age),
+                           now() - make_interval(secs => :age + 1),
+                           now() - make_interval(secs => :age)
+                      FROM generate_series(1, :count) AS n
+                    RETURNING id, status, finished_at
+                ), attempts AS (
+                    INSERT INTO job_attempts (job_id, attempt_number, worker_id, outcome,
+                                              started_at, finished_at)
+                    SELECT id, 1, 'w-old', CAST(:outcome AS attempt_outcome),
+                           finished_at, finished_at
+                      FROM new
+                ), dead AS (
+                    INSERT INTO dead_letters (job_id, queue, job_type, reason, attempts,
+                                              dead_lettered_at)
+                    SELECT id, 'default', 'echo', 'max_attempts_exceeded', 1, finished_at
+                      FROM new WHERE status = 'DEAD_LETTERED'
+                )
+                SELECT id FROM new
+                """
+            ),
+            {
+                "status": status.value,
+                "outcome": _OUTCOME_FOR[status.value],
+                "age": float(finished_ago_seconds),
+                "count": count,
+            },
+        )
+        return [row.id for row in rows]
+
+
+def backdate_finished(engine: Engine, job_id: uuid.UUID, seconds: float) -> None:
+    """Move a finished job's ``finished_at`` into the past, as if retention had passed."""
+    with engine.begin() as conn:
+        updated = conn.execute(
+            text(
+                "UPDATE jobs SET finished_at = finished_at - make_interval(secs => :secs)"
+                " WHERE id = :id AND finished_at IS NOT NULL"
+            ),
+            {"id": job_id, "secs": float(seconds)},
+        ).rowcount
+    assert updated == 1
+
+
+def table_count(engine: Engine, table: str, where: str = "true", **params: Any) -> int:
+    with engine.connect() as conn:
+        return int(
+            conn.execute(text(f"SELECT count(*) FROM {table} WHERE {where}"), params).scalar_one()
+        )

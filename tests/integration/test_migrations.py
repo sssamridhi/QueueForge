@@ -61,6 +61,7 @@ def test_indexes_named_in_the_design_exist(migrated_engine: Engine) -> None:
             "jobs_list_idx",
             "jobs_status_list_idx",
             "jobs_type_list_idx",
+            "jobs_finished_idx",
         },
         "workers": {"workers_heartbeat_idx"},
         "dead_letters": {"dead_letters_active_idx", "dead_letters_job_idx"},

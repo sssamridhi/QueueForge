@@ -32,7 +32,8 @@ submission, worker liveness, and structured operational logs.
    skew cannot cause premature or missed expiry.
 8. **Strict layering.** `domain` has no I/O and no framework imports. `api`,
    `worker`, `scheduler`, `services`, `queue`, and `persistence` depend on
-   `domain`. Nothing depends on `api`, `worker`, or `scheduler`.
+   `domain`. Only the `queueforge` command (`cli`) imports `worker` and
+   `scheduler`; nothing imports `api` or `cli`.
 
 ## 1.2 Component diagram
 
@@ -140,6 +141,8 @@ queueforge/
   logging.py           # structlog JSON, context binding (job_id, attempt, worker_id)
   events.py            # log event names, asserted on by tests
   identity.py          # process ids for workers and schedulers ({host}-{pid}-{hex})
+  cli.py               # `queueforge worker|scheduler|migrate|purge` (M5)
+  healthcheck.py       # liveness file: touch(), `python -m queueforge.healthcheck` (M5)
   domain/
     job.py             # Job, NewJob, JobAttempt, DeadLetter dataclasses; JobStatus enum
     state_machine.py   # ALLOWED_TRANSITIONS, transition(), CLAIMABLE_STATUSES
@@ -153,11 +156,12 @@ queueforge/
                        # heartbeat, worker registration and drain (worker side)
     sweeps.py          # SweepStore protocol + SqlSweepStore, sweep_batch(), run_sweep()
     liveness.py        # expire_leases(), reclaim_idle(), mark_dead_workers(), prune_consumers()
+    maintenance.py     # purge(): retention of finished jobs and dead worker rows (M5)
   persistence/
     db.py              # engine, session factory
     models.py          # SQLAlchemy ORM models (JobRow, ...)
     repositories.py    # every SQL statement: insert, claim, finish, sweeps, dead letters
-    migrate.py         # queueforge-migrate CLI (Alembic configured in code)
+    migrate.py         # `queueforge migrate` (Alembic configured in code)
     migrations/        # Alembic environment and versions, shipped in the package
   queue/
     protocol.py        # Queue protocol + Message dataclass
@@ -174,22 +178,23 @@ queueforge/
     pagination.py      # opaque keyset cursors
     deps.py            # session + queue dependencies
   worker/
-    main.py            # CLI entrypoint: queueforge-worker --queues default; signal handling
+    main.py            # `queueforge worker --queues default`; signal handling
     loop.py            # read -> claim -> run -> record outcome (retry decision) -> ack; drain
     registry.py        # @job_handler("name") decorator, lookup
     context.py         # JobContext passed to handlers
     builtin_handlers.py  # echo, sleep, fail, flaky
     heartbeat.py       # HeartbeatThread, LeaseKeeper
   scheduler/
-    main.py            # CLI entrypoint: queueforge-scheduler
+    main.py            # `queueforge scheduler`
     loop.py            # tick: lease expiry, pending/retry/queued-timeout sweeps, reclaim,
                        # dead workers, consumer pruning
 tests/
   unit/                # no Docker: domain, backoff, state machine, fake queue
   integration/         # real Postgres + Redis via Compose: API, worker, scheduler
-  load/                # k6 scripts
-docker-compose.yml     # postgres, redis (AOF on), migrate (one-shot), api, worker (x2), scheduler
-Dockerfile
+  load/                # k6: submit_and_wait.js (`docker compose run --rm k6`)
+docker-compose.yml     # postgres, redis (AOF on), migrate (one-shot), api, worker (x2),
+                       # scheduler (x2), k6 (profile `load`)
+Dockerfile             # multi-stage; one image for every process, non-root
 pyproject.toml
 .github/workflows/ci.yml
 docs/
@@ -199,13 +204,14 @@ Dependency direction, top to bottom, enforced by an import-linter contract in CI
 
 | Layer | Packages | May import |
 |---|---|---|
+| Command line | `cli` (M5) | everything below except `api` (served by uvicorn) |
 | Entrypoints | `api`, `worker`, `scheduler` (independent of each other) | everything below |
 | Application services | `services` | `persistence`, `queue`, `domain` |
 | Adapters | `persistence`, `queue` (independent of each other) | `domain` |
 | Domain | `domain` | nothing in the project; no frameworks, no I/O |
 
-`config`, `logging` and `events` sit outside the layers and may be imported
-anywhere except `domain`.
+`config`, `logging`, `events`, `identity` and `healthcheck` sit outside the
+layers and may be imported anywhere except `domain`.
 
 `services` was added in M1 (see [06-implementation-notes.md](06-implementation-notes.md)):
 the API and the scheduler both need "publish, then mark QUEUED", and sibling

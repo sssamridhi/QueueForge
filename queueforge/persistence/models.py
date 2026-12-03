@@ -128,6 +128,12 @@ class JobRow(Base):
         Index("jobs_list_idx", text("created_at DESC"), text("id DESC")),
         Index("jobs_status_list_idx", "status", text("created_at DESC"), text("id DESC")),
         Index("jobs_type_list_idx", "job_type", text("created_at DESC"), text("id DESC")),
+        # Purge: terminal jobs oldest first (migration 0002).
+        Index(
+            "jobs_finished_idx",
+            "finished_at",
+            postgresql_where=text("finished_at IS NOT NULL"),
+        ),
     )
 
 

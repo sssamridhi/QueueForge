@@ -104,3 +104,13 @@ def test_liveness_defaults(settings: Settings) -> None:
 def test_dead_after_must_cover_two_heartbeats(clean_env: None) -> None:
     with pytest.raises(ValidationError, match="WORKER_DEAD_AFTER_SECONDS"):
         Settings(_env_file=None, worker_heartbeat_seconds=10, worker_dead_after_seconds=15)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("document", [".env.example", "docs/configuration.md"])
+def test_every_setting_is_documented(document: str) -> None:
+    text = (ROOT / document).read_text(encoding="utf-8")
+    missing = [name.upper() for name in Settings.model_fields if name.upper() not in text]
+    assert missing == [], f"{document} does not mention {missing}"
