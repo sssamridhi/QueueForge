@@ -118,6 +118,14 @@ jobs:
       - name: SIGTERM drains every worker and exits 0
         run: |
           set -eu
+          # Chaos may have just restarted a worker: let each finish starting first.
+          for id in $(docker compose ps -q worker); do
+            since=$(docker inspect -f '{{.State.StartedAt}}' "$id")
+            for _ in $(seq 1 60); do
+              docker logs --since "$since" "$id" 2>&1 | grep -q '"worker.started"' && break
+              sleep 1
+            done
+          done
           docker compose stop worker
           for id in $(docker compose ps -a -q worker); do
             code=$(docker inspect -f '{{.State.ExitCode}}' "$id")

@@ -42,6 +42,9 @@ services:
 
   api:
     build: .
+    # tini as PID 1 forwards signals; the kernel drops a signal to a PID 1 that has
+    # no handler for it, so a SIGTERM during startup would wait for the SIGKILL.
+    init: true
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
       REDIS_URL: redis://redis:6379/0
@@ -67,6 +70,7 @@ services:
 
   worker:
     build: .
+    init: true
     command: ["queueforge-worker"]
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge
@@ -89,6 +93,7 @@ services:
 
   scheduler:
     build: .
+    init: true
     command: ["queueforge-scheduler"]
     environment:
       DATABASE_URL: postgresql+psycopg://queueforge:queueforge@postgres:5432/queueforge

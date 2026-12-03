@@ -33,14 +33,7 @@ log = structlog.get_logger("queueforge.scheduler")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    settings = get_settings()
-    parser = argparse.ArgumentParser(prog="queueforge-scheduler", description=__doc__)
-    parser.parse_args(argv)
-
-    configure_logging(settings.log_level, settings.log_format)
-    engine = create_engine_from_settings(settings)
-    redis = create_redis_client(settings)
-    factory = create_session_factory(engine)
+    # Before any slow setup: as PID 1 an unhandled SIGTERM would be ignored.
     stop = threading.Event()
 
     def request_stop(signum: int, _frame: FrameType | None) -> None:
@@ -49,6 +42,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+
+    settings = get_settings()
+    parser = argparse.ArgumentParser(prog="queueforge-scheduler", description=__doc__)
+    parser.parse_args(argv)
+
+    configure_logging(settings.log_level, settings.log_format)
+    engine = create_engine_from_settings(settings)
+    redis = create_redis_client(settings)
+    factory = create_session_factory(engine)
 
     scheduler = Scheduler(
         SchedulerConfig(

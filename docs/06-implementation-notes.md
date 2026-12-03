@@ -622,6 +622,22 @@ are now limited to `--max-down` (1) containers down at a time, and a tick is
 skipped while a restart is pending. Submissions retry with the same
 `Idempotency-Key` for up to 120 s.
 
+**A SIGTERM during startup was ignored (found by CI).** The first CI run passed
+the chaos step, then one of four workers ignored `docker compose stop` for the
+full 75 s grace period and was SIGKILLed (exit 137). Chaos had just restarted
+it. In a container the worker is PID 1, and the kernel drops a signal to PID 1
+that has no handler for it. The handler was installed only after creating the
+engine and Redis client, so a SIGTERM during imports or setup simply vanished.
+That was reproduced locally by stopping freshly started workers (137 after the
+timeout). Two fixes: Compose runs `api`, `worker` and `scheduler` with
+`init: true`, so tini is PID 1 and forwards signals; and both entrypoints
+install their handlers before any slow setup. A worker stopped mid-import now
+exits 143 at once (it holds nothing yet), and one stopped after that exits 0;
+three trials stopped in about 2.5 s each. CI's drain step now waits for each
+worker's `worker.started` before stopping it, so that it tests the drain it
+names. Any other deployment needs the same: an init process, or a runtime
+that does not run the worker as PID 1.
+
 **The lease keeper is cheap.** Starting, stopping and joining it costs 0.3 ms per
 job (2000 iterations against the fake store), against a median of 30 ms from
 claim to outcome for an `echo` job on the Compose stack. M4 adds no measurable

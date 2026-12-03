@@ -183,4 +183,8 @@ status 1; the lease path recovers the job. Compose sets the worker's
 `stop_grace_period` to 75 s, above the default 60 s lease, so a job that fits in
 one lease finishes inside the grace period.
 
+Signal handlers are installed before any other setup, and containers run with an
+init process (`init: true`): as PID 1 without a handler, a SIGTERM during
+startup would be dropped by the kernel and the stop would wait for SIGKILL.
+
 **Scheduler:** stateless; a stop flag ends the tick loop after the current tick.

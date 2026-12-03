@@ -53,6 +53,14 @@ def make_stop_handler(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # First, before any slow setup: in a container this process may be PID 1, and
+    # the kernel drops a signal to PID 1 that has no handler, so a SIGTERM during
+    # startup would otherwise be ignored until the orchestrator's SIGKILL.
+    stop = threading.Event()
+    handler = make_stop_handler(stop)
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+
     settings = get_settings()
     parser = argparse.ArgumentParser(prog="queueforge-worker", description=__doc__)
     parser.add_argument("--queues", default=settings.worker_queues)
@@ -64,11 +72,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     engine = create_engine_from_settings(settings)
     redis = create_redis_client(settings)
-    stop = threading.Event()
-
-    handler = make_stop_handler(stop)
-    signal.signal(signal.SIGTERM, handler)
-    signal.signal(signal.SIGINT, handler)
 
     worker = Worker(
         WorkerConfig(
